@@ -2,19 +2,22 @@ use crate::common::database_hosts_are_local;
 use std::fs;
 use std::io::Read;
 
+use safe_migrate::_internal::analysis::expr_ir::ExprIr;
 use safe_migrate::_internal::analysis::facts::{
     ConnectionTarget, PublicationObjectFact, PublicationRowFilter, PublicationScope,
 };
 use safe_migrate::_internal::analysis::graph::DependencyKind;
 use safe_migrate::_internal::analysis::state::AnalysisState;
 use safe_migrate::_internal::ast::identifiers::ObjectId;
-use safe_migrate::_internal::db::cache::{CACHE_V8_MAGIC, DbCacheVersioned};
+use safe_migrate::_internal::db::cache::{CACHE_MAGIC, CatalogFamily, DbCacheVersioned};
 use safe_migrate::_internal::engine::engine::SafeMigrateEngine;
 use safe_migrate::_internal::model::constraint::ConstraintKind;
 use safe_migrate::_internal::model::function::{
     FunctionOverlay, RoutineKind, SecurityMode, Volatility,
 };
+use safe_migrate::_internal::model::index::{IndexKeyKind, IndexPredicate};
 use safe_migrate::_internal::model::replication::{PublicationOverlay, SubscriptionOverlay};
+use safe_migrate::_internal::model::types::TypeKind;
 use safe_migrate::_internal::sync::sync_cache;
 use safe_migrate::api::Config;
 
@@ -27,7 +30,9 @@ const CONNECTED_SUBSCRIPTION: &str = "sm_v7_connected_subscription";
 const CONNECTION_SENTINEL: &str = "sm_v7_connection_secret_must_not_enter_cache";
 
 fn cleanup(client: &mut postgres::Client) {
-    for subscription in [CONNECTED_SUBSCRIPTION, SUBSCRIPTION] {
+    // Drop the slot-less catalog subscription first so a remote slot failure on
+    // CONNECTED_SUBSCRIPTION can never leave SUBSCRIPTION orphaned.
+    for subscription in [SUBSCRIPTION, CONNECTED_SUBSCRIPTION] {
         let exists: bool = client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM pg_subscription WHERE subname = $1)",
@@ -40,19 +45,27 @@ fn cleanup(client: &mut postgres::Client) {
             // executed outside a transaction.  Send each statement as its
             // own simple query; combining it with ALTER in batch_execute can
             // make the server treat the command string as a transaction block.
-            client
-                .batch_execute(&format!("ALTER SUBSCRIPTION {subscription} DISABLE;"))
-                .expect("disable live catalog subscription");
+            let _ = client.batch_execute(&format!("ALTER SUBSCRIPTION {subscription} DISABLE;"));
             if subscription != CONNECTED_SUBSCRIPTION {
                 client
                     .batch_execute(&format!(
                         "ALTER SUBSCRIPTION {subscription} SET (slot_name = NONE);"
                     ))
                     .expect("detach live catalog replication slot");
-            }
-            client
+                client
+                    .batch_execute(&format!("DROP SUBSCRIPTION {subscription};"))
+                    .expect("remove live catalog subscription");
+            } else if client
                 .batch_execute(&format!("DROP SUBSCRIPTION {subscription};"))
-                .expect("remove live catalog subscription");
+                .is_err()
+            {
+                let _ = client.batch_execute(&format!(
+                    "ALTER SUBSCRIPTION {subscription} SET (slot_name = NONE);"
+                ));
+                client
+                    .batch_execute(&format!("DROP SUBSCRIPTION {subscription};"))
+                    .expect("remove connected live catalog subscription after detaching slot");
+            }
         }
     }
     client
@@ -75,6 +88,16 @@ impl Drop for CatalogCleanup {
     }
 }
 
+struct PublisherCleanup(postgres::Config);
+
+impl Drop for PublisherCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut client) = self.0.connect(postgres::NoTls) {
+            cleanup_publisher(&mut client);
+        }
+    }
+}
+
 fn decode_cache(path: &std::path::Path) -> (crate::_internal::db::cache::DbCache, Vec<u8>) {
     let encoded = fs::read(path).expect("read synchronized cache");
     let mut decoder = zstd::stream::Decoder::new(encoded.as_slice()).expect("decode cache zstd");
@@ -83,21 +106,19 @@ fn decode_cache(path: &std::path::Path) -> (crate::_internal::db::cache::DbCache
         .read_to_end(&mut payload)
         .expect("read decoded cache payload");
     let v7_payload = payload
-        .strip_prefix(CACHE_V8_MAGIC)
+        .strip_prefix(CACHE_MAGIC)
         .expect("catalog sync must write a V8 cache");
     let config = bincode::config::standard().with_variable_int_encoding();
     let (versioned, bytes_read): (DbCacheVersioned, usize) =
         bincode::serde::decode_from_slice(v7_payload, config).expect("decode V8 cache");
     assert_eq!(bytes_read, v7_payload.len());
-    let DbCacheVersioned::V8(cache) = versioned else {
+    let Ok(cache) = versioned.into_cache() else {
         panic!("catalog sync must encode the V8 cache variant");
     };
-    (*cache, payload)
+    (cache, payload)
 }
 
-fn live_database() -> (postgres::Config, String, i32) {
-    let database_url =
-        std::env::var("DATABASE_URL").expect("DATABASE_URL is required for live catalog sync");
+fn live_database(database_url: &str) -> (postgres::Config, String, i32) {
     let database_config: postgres::Config = database_url
         .parse()
         .expect("live catalog DATABASE_URL is invalid");
@@ -154,6 +175,7 @@ fn seed_catalog(client: &mut postgres::Client, version: i32) {
                derived integer GENERATED ALWAYS AS (source * 2) STORED
              );
              CREATE SEQUENCE {SCHEMA}.standalone_default_seq;
+             SELECT nextval('{SCHEMA}.standalone_default_seq'::regclass);
              CREATE TABLE {SCHEMA}.default_source (
                value integer DEFAULT nextval('{SCHEMA}.standalone_default_seq'::regclass)
              );
@@ -178,10 +200,20 @@ fn seed_catalog(client: &mut postgres::Client, version: i32) {
                RETURNS integer LANGUAGE sql IMMUTABLE
                AS 'SELECT COALESCE(state, 0) + value';
              CREATE AGGREGATE {SCHEMA}.total(integer) (
-               SFUNC = {SCHEMA}.add_values,
-               STYPE = integer,
-               INITCOND = '0'
+                SFUNC = {SCHEMA}.add_values,
+                STYPE = integer,
+                INITCOND = '0'
              );
+             CREATE AGGREGATE {SCHEMA}.pctl(double precision ORDER BY double precision) (
+                SFUNC = float8pl,
+                STYPE = double precision,
+                FINALFUNC = float8pl
+             );
+             CREATE DOMAIN {SCHEMA}.positive_score AS integer CHECK (VALUE > 0);
+             CREATE DOMAIN {SCHEMA}.positive_scores AS integer[] CHECK (VALUE IS NOT NULL);
+             CREATE TYPE {SCHEMA}.mood AS ENUM ('calm', 'anxious');
+             CREATE TYPE {SCHEMA}.score_span AS RANGE (subtype = float8);
+             CREATE TYPE {SCHEMA}.reading AS (value integer, taken_at timestamp);
              CREATE FUNCTION {SCHEMA}.win_rank() RETURNS bigint
                AS 'window_row_number' LANGUAGE internal WINDOW;"
         ))
@@ -244,6 +276,10 @@ fn seed_catalog(client: &mut postgres::Client, version: i32) {
         .expect("create disconnected live subscription");
 }
 
+fn same_type_kind(left: &TypeKind, right: &TypeKind) -> bool {
+    std::mem::discriminant(left) == std::mem::discriminant(right)
+}
+
 fn inspect_cache(path: &std::path::Path) -> serde_json::Value {
     let mut command = crate::common::safe_migrate_command();
     let output = command
@@ -265,7 +301,12 @@ fn attributes(
 ) -> std::collections::BTreeMap<&str, &str> {
     values
         .iter()
-        .map(|attribute| (attribute.name.as_str(), attribute.value.as_str()))
+        .map(|attribute| {
+            (
+                attribute.name.as_str(),
+                attribute.value.as_deref().unwrap_or(""),
+            )
+        })
         .collect()
 }
 
@@ -374,8 +415,12 @@ fn live_catalog_database_guard_accepts_only_local_hosts() {
 #[test]
 #[ignore = "requires a live local PostgreSQL database via DATABASE_URL"]
 fn live_sync_preserves_routine_and_replication_catalogs_without_connection_secrets() {
-    let _live_database_guard = crate::internal_tests::live_database_test_lock();
-    let (database_config, expected_owner, version) = live_database();
+    let guard = crate::internal_tests::live_database_test_lock();
+    let (database_config, expected_owner, version) = live_database(
+        &guard
+            .url()
+            .expect("DATABASE_URL is required for live catalog sync"),
+    );
     let _cleanup = CatalogCleanup(database_config.clone());
     let mut client = database_config
         .connect(postgres::NoTls)
@@ -417,6 +462,13 @@ fn live_sync_preserves_routine_and_replication_catalogs_without_connection_secre
     );
     let default_table = ObjectId::new(SCHEMA, "default_source");
     let default_sequence = ObjectId::new(SCHEMA, "standalone_default_seq");
+    let sequence = cache
+        .sequences
+        .get(&default_sequence)
+        .expect("synchronized standalone sequence");
+    assert_eq!(sequence.runtime.last_value, Some(1));
+    assert_eq!(sequence.runtime.is_called, Some(true));
+    assert!(!sequence.runtime_exact);
     assert!(
         cache
             .default_sequence_dependencies
@@ -438,23 +490,31 @@ fn live_sync_preserves_routine_and_replication_catalogs_without_connection_secre
         .iter()
         .find(|index| index.index_id == ObjectId::new(SCHEMA, "entries_note_key"))
         .expect("synchronized simple unique index");
-    assert_eq!(simple_unique.using_method, "btree");
-    assert_eq!(simple_unique.key_columns, ["note"]);
-    assert!(simple_unique.included_columns.is_empty());
-    assert!(!simple_unique.has_expression_keys);
-    assert!(!simple_unique.has_predicate);
-    assert!(simple_unique.is_unique);
-    assert!(simple_unique.is_valid && simple_unique.is_ready && simple_unique.is_live);
-    assert!(simple_unique.has_default_sort_order);
-    assert!(simple_unique.has_default_opclasses);
-    assert!(simple_unique.has_default_collations);
+    let definition = &simple_unique.definition;
+    assert_eq!(definition.method.as_deref(), Some("btree"));
+    assert_eq!(definition.key_column_names(), ["note"]);
+    assert!(definition.included_column_names().is_empty());
+    assert!(!definition.has_expression_keys());
+    assert!(!definition.has_predicate());
+    assert!(definition.unique);
+    assert!(definition.is_usable());
+    // A plain single-column index names no explicit opclass, collation or
+    // order, so every key must come back completely default.
+    assert!(definition.keys.iter().all(|key| key.is_plain()));
     let partial = cache
         .indexes
         .iter()
         .find(|index| index.index_id == ObjectId::new(SCHEMA, "entries_note_partial_key"))
         .expect("synchronized partial index");
-    assert!(partial.has_predicate);
-    assert_eq!(partial.key_columns, ["id"]);
+    assert_eq!(
+        partial.definition.predicate,
+        IndexPredicate::Catalog(ExprIr::BinaryOp {
+            left: Box::new(ExprIr::ColumnRef("note".into())),
+            op: "IS NOT".into(),
+            right: Box::new(ExprIr::Literal("NULL".into())),
+        })
+    );
+    assert_eq!(partial.definition.key_column_names(), ["id"]);
     assert_eq!(partial.dependency_columns, ["id", "note"]);
     assert!(partial.dependency_columns_known);
     let expression = cache
@@ -462,12 +522,26 @@ fn live_sync_preserves_routine_and_replication_catalogs_without_connection_secre
         .iter()
         .find(|index| index.index_id == ObjectId::new(SCHEMA, "entries_note_expression_idx"))
         .expect("synchronized expression index");
-    assert!(expression.has_expression_keys);
+    // An expression key names no column, yet the key is still present and
+    // counted. The old model recorded no key column here, which is what let two
+    // different expression indexes compare equal.
+    assert!(expression.definition.has_expression_keys());
+    assert!(
+        expression.definition.keys.len() > expression.definition.key_column_names().len(),
+        "expression keys must still occupy key positions"
+    );
+    assert_eq!(
+        expression.definition.keys[0].kind,
+        IndexKeyKind::CatalogExpression(ExprIr::FunctionCall {
+            name: "lower".into(),
+            args: vec![ExprIr::ColumnRef("note".into())],
+        })
+    );
     assert_eq!(expression.dependency_columns, ["note"]);
     assert!(expression.dependency_columns_known);
     assert!(cache.indexes.iter().any(|index| {
         index.index_id == ObjectId::new(SCHEMA, "entries_id_include_idx")
-            && index.included_columns == ["note"]
+            && index.definition.included_column_names() == ["note"]
     }));
     let extended_statistics = cache
         .relations
@@ -597,6 +671,22 @@ fn live_sync_preserves_routine_and_replication_catalogs_without_connection_secre
     assert!(cache.functions.contains_key(
         &safe_migrate::_internal::ast::identifiers::ObjectId::new(SCHEMA, "with_out(integer)")
     ));
+    let ordered_aggregate = cache
+        .functions
+        .get(&ObjectId::new(
+            SCHEMA,
+            "pctl(double precision,double precision)",
+        ))
+        .expect("synchronized ordered-set aggregate");
+    assert_eq!(ordered_aggregate.routine_kind, RoutineKind::Aggregate);
+    let ordered_metadata = ordered_aggregate
+        .aggregate
+        .expect("ordered-set aggregate metadata");
+    assert_eq!(
+        ordered_metadata.kind,
+        safe_migrate::_internal::model::aggregate::AggregateKind::OrderedSet
+    );
+    assert_eq!(ordered_metadata.direct_count, 1);
     for (name, kind, args, result, volatility, language) in [
         (
             "with_out(integer)",
@@ -657,7 +747,131 @@ fn live_sync_preserves_routine_and_replication_catalogs_without_connection_secre
             SecurityMode::Invoker,
             "security for {name}"
         );
+        assert_eq!(
+            routine.internal_type_owner, None,
+            "only a range type owns its constructors, so {name} must not be owned"
+        );
     }
+
+    let plpgsql = cache
+        .extensions
+        .get("plpgsql")
+        .expect("synchronized plpgsql extension");
+    assert_eq!(plpgsql.schema.as_deref(), Some("pg_catalog"));
+    assert!(!plpgsql.members.is_empty());
+    assert!(
+        !plpgsql.members_complete,
+        "plpgsql owns unmodeled catalog classes such as pg_language"
+    );
+
+    // `Types` coverage is what lets the analyzer assert a type is absent, so
+    // every independently-nameable typtype must reach the cache. PostgreSQL
+    // auto-creates a multirange alongside each range.
+    for (name, expected_kind) in [
+        ("mood", TypeKind::Enum { variants: vec![] }),
+        (
+            "positive_score",
+            TypeKind::Domain {
+                base_type: "integer".into(),
+                base_type_id: None,
+                collation: None,
+                collation_id: None,
+                default: None,
+                default_text: None,
+                not_null: false,
+                not_null_constraint: None,
+                constraints: Default::default(),
+            },
+        ),
+        ("reading", TypeKind::Composite { fields: vec![] }),
+        (
+            "score_span",
+            TypeKind::Range {
+                subtype: Some("int4".to_string()),
+                subtype_id: None,
+                multirange: Some(ObjectId::new(SCHEMA, "score_span_multirange")),
+                collation: None,
+                collation_id: None,
+                opclass: None,
+                opclass_id: None,
+                canonical: None,
+                canonical_id: None,
+                subtype_diff: None,
+                subtype_diff_id: None,
+            },
+        ),
+        (
+            "score_span_multirange",
+            TypeKind::Multirange {
+                range: Some(ObjectId::new(SCHEMA, "score_span")),
+            },
+        ),
+    ] {
+        let type_state = cache
+            .types
+            .get(&ObjectId::new(SCHEMA, name))
+            .unwrap_or_else(|| panic!("synchronized type {SCHEMA}.{name}"));
+        // Only the variant is compared; the modeled payload is asserted
+        // separately so this check cannot drift with layout changes.
+        assert!(
+            same_type_kind(&type_state.kind, &expected_kind),
+            "type kind for {SCHEMA}.{name}: got {:?}",
+            type_state.kind
+        );
+    }
+
+    let domain = cache
+        .types
+        .get(&ObjectId::new(SCHEMA, "positive_score"))
+        .expect("synchronized domain");
+    let TypeKind::Domain {
+        base_type,
+        constraints,
+        not_null,
+        ..
+    } = &domain.kind
+    else {
+        panic!("positive_score must be a domain");
+    };
+    assert_eq!(base_type, "integer");
+    assert!(!not_null);
+    let check = constraints
+        .get("positive_score_check")
+        .expect("synchronized domain check");
+    assert!(check.validated);
+    assert_eq!(check.expression_text.as_deref(), Some("(VALUE > 0)"));
+
+    let array_domain = cache
+        .types
+        .get(&ObjectId::new(SCHEMA, "positive_scores"))
+        .expect("synchronized array domain");
+    let TypeKind::Domain { base_type, .. } = &array_domain.kind else {
+        panic!("positive_scores must be a domain");
+    };
+    assert_eq!(base_type, "integer[]");
+
+    let builtins = cache
+        .builtin_types
+        .as_ref()
+        .expect("synchronized built-in types");
+    assert!(builtins.resolve("text").expect("text").collatable);
+    assert!(builtins.resolve("varchar").expect("varchar").collatable);
+    assert!(!builtins.resolve("int4").expect("int4").collatable);
+
+    // PostgreSQL records the range constructor as an internal part of the
+    // range type, so the type owns it rather than the reverse.
+    let constructor = cache
+        .functions
+        .get(&ObjectId::new(
+            SCHEMA,
+            "score_span(double precision,double precision)",
+        ))
+        .expect("synchronized range constructor");
+    assert_eq!(
+        constructor.internal_type_owner,
+        Some(ObjectId::new(SCHEMA, "score_span")),
+        "range constructor ownership"
+    );
 
     let publication = cache
         .publications
@@ -805,8 +1019,12 @@ fn live_sync_preserves_routine_and_replication_catalogs_without_connection_secre
 #[test]
 #[ignore = "requires a live local PostgreSQL database via DATABASE_URL"]
 fn live_routine_and_replication_mutations_match_postgresql() {
-    let _live_database_guard = crate::internal_tests::live_database_test_lock();
-    let (database_config, _expected_owner, version) = live_database();
+    let guard = crate::internal_tests::live_database_test_lock();
+    let (database_config, _expected_owner, version) = live_database(
+        &guard
+            .url()
+            .expect("DATABASE_URL is required for live catalog sync"),
+    );
     let _cleanup = CatalogCleanup(database_config.clone());
     let mut client = database_config
         .connect(postgres::NoTls)
@@ -822,9 +1040,15 @@ fn live_routine_and_replication_mutations_match_postgresql() {
 
     let alter_sql = format!(
         "ALTER FUNCTION {SCHEMA}.with_out(integer) STABLE;
+         ALTER ROUTINE {SCHEMA}.with_out(integer) COST 50 PARALLEL SAFE SET search_path = public RESET search_path;
          ALTER PROCEDURE {SCHEMA}.record_value(integer) RENAME TO record_value_renamed;
+         ALTER PROCEDURE {SCHEMA}.record_value_renamed(integer) SET work_mem = '4MB' RESET ALL;
          ALTER AGGREGATE {SCHEMA}.total(integer) RENAME TO total_renamed;
          ALTER FUNCTION {SCHEMA}.win_rank() STABLE;
+         CREATE STATISTICS {SCHEMA}.view_source_stats (dependencies, ndistinct) ON id, note FROM {SCHEMA}.view_source;
+         ALTER STATISTICS {SCHEMA}.view_source_stats SET STATISTICS 150;
+         ANALYZE {SCHEMA}.view_source (id, note);
+         DROP STATISTICS {SCHEMA}.view_source_stats;
          ALTER TABLE {SCHEMA}.entries
            ADD CONSTRAINT entries_score_check CHECK (score >= 0),
            ADD CONSTRAINT entries_period_excl EXCLUDE USING gist (period WITH &&);
@@ -854,6 +1078,7 @@ fn live_routine_and_replication_mutations_match_postgresql() {
         "record_value_renamed(integer)",
         "add_values(integer,integer)",
         "total_renamed(integer)",
+        "pctl(double precision,double precision)",
         "win_rank()",
     ] {
         assert_routine_matches(&state, &altered, &ObjectId::new(SCHEMA, name));
@@ -998,7 +1223,7 @@ fn live_routine_and_replication_mutations_match_postgresql() {
 #[test]
 #[ignore = "requires local subscriber and publisher databases"]
 fn live_connected_subscription_round_trip_is_redacted_and_exact() {
-    let _live_database_guard = crate::internal_tests::live_database_test_lock();
+    let guard = crate::internal_tests::live_database_test_lock();
     let publisher_url = std::env::var("PUBLISHER_DATABASE_URL")
         .expect("PUBLISHER_DATABASE_URL is required for connected subscription validation");
     let subscription_url = std::env::var("SUBSCRIPTION_DATABASE_URL")
@@ -1014,6 +1239,7 @@ fn live_connected_subscription_round_trip_is_redacted_and_exact() {
         database_hosts_are_local(&publisher_config),
         "connected subscription validation accepts only a local publisher"
     );
+    let _publisher_cleanup = PublisherCleanup(publisher_config.clone());
     let mut publisher = publisher_config
         .connect(postgres::NoTls)
         .expect("connect to logical replication publisher");
@@ -1026,7 +1252,11 @@ fn live_connected_subscription_round_trip_is_redacted_and_exact() {
         ))
         .expect("seed logical replication publisher");
 
-    let (subscriber_config, _, subscriber_version) = live_database();
+    let (subscriber_config, _, subscriber_version) = live_database(
+        &guard
+            .url()
+            .expect("DATABASE_URL is required for live catalog sync"),
+    );
     let _cleanup = CatalogCleanup(subscriber_config.clone());
     let mut subscriber = subscriber_config
         .connect(postgres::NoTls)
@@ -1076,4 +1306,233 @@ fn live_connected_subscription_round_trip_is_redacted_and_exact() {
 
     cleanup(&mut subscriber);
     cleanup_publisher(&mut publisher);
+}
+
+#[test]
+#[ignore = "requires a live local PostgreSQL database via DATABASE_URL"]
+fn scoped_dependency_identity_includes_routine_signature() {
+    let guard = crate::internal_tests::live_database_test_lock();
+    let (database_config, _, _) = live_database(
+        &guard
+            .url()
+            .expect("DATABASE_URL is required for scoped dependency sync"),
+    );
+    let _cleanup = CatalogCleanup(database_config.clone());
+    let mut client = database_config
+        .connect(postgres::NoTls)
+        .expect("connect for scoped dependency sync");
+
+    let scope = "sm_v7_scope";
+    let outside = "sm_v7_outside";
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {scope} CASCADE;
+             DROP SCHEMA IF EXISTS {outside} CASCADE;
+             CREATE SCHEMA {scope};
+             CREATE SCHEMA {outside};
+             CREATE FUNCTION {scope}.f(value integer) RETURNS integer
+               LANGUAGE sql IMMUTABLE AS 'SELECT value';
+             CREATE VIEW {outside}.v AS SELECT {scope}.f(1) AS value;"
+        ))
+        .expect("seed scoped routine dependency");
+
+    let temp_dir = tempfile::tempdir().expect("create scoped dependency directory");
+    let cache_path = temp_dir.path().join("scoped.cache");
+    sync_cache(&cache_path, Some(&[scope.to_string()]), false)
+        .expect("sync scoped routine dependency");
+    let (cache, _) = decode_cache(&cache_path);
+
+    let scoped = ObjectId::new(scope, "f(integer)");
+    let external = ObjectId::new(outside, "v");
+    assert!(
+        cache.scoped_external_dependencies.iter().any(|edge| {
+            edge.family == CatalogFamily::Routines
+                && edge.scoped == scoped
+                && edge.external.as_ref() == Some(&external)
+        }),
+        "missing signed scoped routine edge: {:?}",
+        cache.scoped_external_dependencies
+    );
+
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA {outside} CASCADE;
+             DROP SCHEMA {scope} CASCADE;"
+        ))
+        .expect("remove scoped dependency fixtures");
+}
+
+#[test]
+#[ignore = "requires a live local PostgreSQL database via DATABASE_URL"]
+fn scoped_table_without_external_dependents_stays_evaluated() {
+    let guard = crate::internal_tests::live_database_test_lock();
+    let (database_config, _, _) = live_database(
+        &guard
+            .url()
+            .expect("DATABASE_URL is required for scoped table sync"),
+    );
+    let _cleanup = CatalogCleanup(database_config.clone());
+    let mut client = database_config
+        .connect(postgres::NoTls)
+        .expect("connect for scoped table sync");
+
+    let scope = "sm_v7_table_scope";
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {scope} CASCADE;
+             CREATE SCHEMA {scope};
+             CREATE TABLE {scope}.t (id integer PRIMARY KEY);"
+        ))
+        .expect("seed scoped table");
+
+    let temp_dir = tempfile::tempdir().expect("create scoped table directory");
+    let cache_path = temp_dir.path().join("scoped-table.cache");
+    sync_cache(&cache_path, Some(&[scope.to_string()]), false).expect("sync scoped table");
+    let (cache, _) = decode_cache(&cache_path);
+
+    let table = ObjectId::new(scope, "t");
+    assert!(
+        !cache
+            .scoped_external_dependencies
+            .iter()
+            .any(|edge| edge.family == CatalogFamily::Relations && edge.scoped == table),
+        "a table's own row type must not look like an external dependent: {:?}",
+        cache.scoped_external_dependencies
+    );
+    let state = AnalysisState::new(cache);
+    assert!(
+        !state.baseline_scoped_family_object(&table, CatalogFamily::Relations),
+        "a table without external dependents must stay evaluatable"
+    );
+
+    client
+        .batch_execute(&format!("DROP SCHEMA {scope} CASCADE;"))
+        .expect("remove scoped table fixture");
+}
+
+#[test]
+#[ignore = "requires a live local PostgreSQL database via DATABASE_URL"]
+fn trigger_parent_edges_require_tgparentid() {
+    let guard = crate::internal_tests::live_database_test_lock();
+    let (database_config, _, _) = live_database(
+        &guard
+            .url()
+            .expect("DATABASE_URL is required for trigger parent sync"),
+    );
+    let _cleanup = CatalogCleanup(database_config.clone());
+    let mut client = database_config
+        .connect(postgres::NoTls)
+        .expect("connect for trigger parent sync");
+
+    let scope = "sm_v7_trigger_scope";
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {scope} CASCADE;
+             CREATE SCHEMA {scope};
+             CREATE FUNCTION {scope}.trg() RETURNS trigger
+               LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+             CREATE TABLE {scope}.parent (id integer);
+             CREATE TABLE {scope}.child () INHERITS ({scope}.parent);
+             CREATE TRIGGER same_name BEFORE INSERT ON {scope}.parent
+               FOR EACH ROW EXECUTE FUNCTION {scope}.trg();
+             CREATE TRIGGER same_name BEFORE INSERT ON {scope}.child
+               FOR EACH ROW EXECUTE FUNCTION {scope}.trg();
+             CREATE TABLE {scope}.part_parent (id integer) PARTITION BY RANGE (id);
+             CREATE TABLE {scope}.part_child PARTITION OF {scope}.part_parent
+               FOR VALUES FROM (0) TO (10);
+             CREATE TRIGGER part_trg BEFORE INSERT ON {scope}.part_parent
+               FOR EACH ROW EXECUTE FUNCTION {scope}.trg();"
+        ))
+        .expect("seed trigger parent fixtures");
+
+    let temp_dir = tempfile::tempdir().expect("create trigger parent directory");
+    let cache_path = temp_dir.path().join("triggers.cache");
+    sync_cache(&cache_path, Some(&[scope.to_string()]), false).expect("sync trigger parents");
+    let (cache, _) = decode_cache(&cache_path);
+
+    let child_trigger = cache
+        .triggers
+        .iter()
+        .find(|trigger| {
+            trigger.table_id == ObjectId::new(scope, "child")
+                && trigger.trigger_id == ObjectId::new(scope, "same_name")
+        })
+        .expect("synchronized child trigger");
+    assert_eq!(
+        child_trigger.parent_trigger_id, None,
+        "an independently-created child trigger must not inherit a same-named parent trigger"
+    );
+
+    let partition_trigger = cache
+        .triggers
+        .iter()
+        .find(|trigger| {
+            trigger.table_id == ObjectId::new(scope, "part_child")
+                && trigger.trigger_id == ObjectId::new(scope, "part_trg")
+        })
+        .expect("synchronized partition trigger");
+    assert_eq!(
+        partition_trigger.parent_trigger_id,
+        Some(ObjectId::new(scope, "part_parent\0part_trg")),
+        "a cloned partition trigger must retain its catalog parent"
+    );
+
+    client
+        .batch_execute(&format!("DROP SCHEMA {scope} CASCADE;"))
+        .expect("remove trigger parent fixtures");
+}
+
+#[test]
+#[ignore = "requires a live local PostgreSQL database via DATABASE_URL"]
+fn foreign_table_view_dependencies_are_synchronized() {
+    let guard = crate::internal_tests::live_database_test_lock();
+    let (database_config, _, _) = live_database(
+        &guard
+            .url()
+            .expect("DATABASE_URL is required for foreign table dependency sync"),
+    );
+    let _cleanup = CatalogCleanup(database_config.clone());
+    let mut client = database_config
+        .connect(postgres::NoTls)
+        .expect("connect for foreign table dependency sync");
+
+    let scope = "sm_v7_foreign_scope";
+    let wrapper = "sm_v7_foreign_wrapper";
+    let server = "sm_v7_foreign_server";
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {scope} CASCADE;
+             DROP SERVER IF EXISTS {server} CASCADE;
+             DROP FOREIGN DATA WRAPPER IF EXISTS {wrapper} CASCADE;
+             CREATE SCHEMA {scope};
+             CREATE FOREIGN DATA WRAPPER {wrapper} NO HANDLER NO VALIDATOR;
+             CREATE SERVER {server} FOREIGN DATA WRAPPER {wrapper};
+             CREATE FOREIGN TABLE {scope}.ft_orders (id integer) SERVER {server};
+             CREATE VIEW {scope}.ft_view AS SELECT id FROM {scope}.ft_orders;"
+        ))
+        .expect("seed foreign table dependency fixtures");
+
+    let temp_dir = tempfile::tempdir().expect("create foreign table dependency directory");
+    let cache_path = temp_dir.path().join("foreign-dependencies.cache");
+    sync_cache(&cache_path, Some(&[scope.to_string()]), false)
+        .expect("sync foreign table dependencies");
+    let (cache, _) = decode_cache(&cache_path);
+
+    assert!(
+        cache.dependencies.iter().any(|dependency| {
+            dependency.dependent == ObjectId::new(scope, "ft_view")
+                && dependency.referenced == ObjectId::new(scope, "ft_orders")
+                && dependency.referenced_column.as_deref() == Some("id")
+        }),
+        "foreign table column dependency is missing: {:?}",
+        cache.dependencies
+    );
+
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA {scope} CASCADE;
+             DROP SERVER {server} CASCADE;
+             DROP FOREIGN DATA WRAPPER {wrapper} CASCADE;"
+        ))
+        .expect("remove foreign table dependency fixtures");
 }

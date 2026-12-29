@@ -1,0 +1,2571 @@
+use super::*;
+
+#[test]
+fn routines_do_not_resolve_through_the_temporary_schema() {
+    // PostgreSQL skips the temp namespace for functions and operators, so a
+    // temp table must never satisfy a routine reference.
+    let engine = setup_engine();
+    let mut state = setup_state();
+    let v = engine
+        .analyze(
+            "CREATE TEMP TABLE f (id int);
+                 DROP FUNCTION f();",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        !state.relation_is_present(&object_id("public", "f")),
+        "the temp table must not be visible under public: {v:?}"
+    );
+}
+
+#[test]
+fn sequence_parameter_merge_mirrors_postgresql_init_params() {
+    use safe_migrate::_internal::model::sequence::SequenceOverlay;
+
+    let engine = setup_engine();
+    let parameters = |sql: &str| {
+        let mut state = setup_state();
+        engine
+            .analyze(sql, &mut state)
+            .expect("sequence statements should analyze");
+        let Some(SequenceOverlay::Present(sequence)) =
+            state.local.sequences.get(&object_id("public", "s"))
+        else {
+            panic!("sequence 's' should remain present");
+        };
+        sequence.parameters.clone()
+    };
+
+    // A bare type change re-derives a bound that sat at the old type's
+    // limit; an explicitly chosen bound is left alone.
+    let narrowed = parameters("CREATE SEQUENCE s; ALTER SEQUENCE s AS smallint;");
+    assert_eq!(narrowed.data_type, "smallint");
+    assert_eq!(narrowed.max_value, i16::MAX as i64);
+    assert_eq!(narrowed.min_value, 1);
+    assert_eq!(narrowed.start_value, 1);
+
+    let explicit = parameters("CREATE SEQUENCE s MAXVALUE 100; ALTER SEQUENCE s AS smallint;");
+    assert_eq!(explicit.data_type, "smallint");
+    assert_eq!(explicit.max_value, 100);
+
+    let overridden = parameters("CREATE SEQUENCE s; ALTER SEQUENCE s AS smallint MAXVALUE 100;");
+    assert_eq!(overridden.max_value, 100);
+
+    // The reset is per bound: only the bound at the old type's limit moves.
+    let per_bound = parameters(
+        "CREATE SEQUENCE s MINVALUE -9223372036854775808 START WITH -32768;
+             ALTER SEQUENCE s AS smallint;",
+    );
+    assert_eq!(per_bound.min_value, i16::MIN as i64);
+    assert_eq!(per_bound.max_value, i16::MAX as i64);
+
+    // NO MINVALUE / NO MAXVALUE derive from the final increment, so the
+    // clause order cannot change the outcome.
+    let bounds_early = parameters(
+        "CREATE SEQUENCE s MINVALUE -10 START WITH -1;
+             ALTER SEQUENCE s NO MAXVALUE NO MINVALUE INCREMENT BY -1;",
+    );
+    let bounds_late = parameters(
+        "CREATE SEQUENCE s MINVALUE -10 START WITH -1;
+             ALTER SEQUENCE s INCREMENT BY -1 NO MINVALUE NO MAXVALUE;",
+    );
+    assert_eq!(bounds_early, bounds_late);
+    assert_eq!(bounds_late.increment, -1);
+    assert_eq!(bounds_late.max_value, -1);
+    assert_eq!(bounds_late.min_value, i64::MIN);
+
+    // The create path derives the start from the final bounds and the
+    // increment from the data type.
+    let created = parameters("CREATE SEQUENCE s MINVALUE 10;");
+    assert_eq!(created.start_value, 10);
+    assert_eq!(created.min_value, 10);
+    let descending = parameters("CREATE SEQUENCE s AS smallint INCREMENT BY -1;");
+    assert_eq!(descending.min_value, i16::MIN as i64);
+    assert_eq!(descending.max_value, -1);
+    assert_eq!(descending.start_value, -1);
+}
+
+#[test]
+fn identity_sequence_parameters_mirror_postgresql() {
+    use safe_migrate::_internal::model::sequence::SequenceOverlay;
+
+    let engine = setup_engine();
+    let reason = |sql: &str| {
+        let mut state = setup_state();
+        engine
+            .analyze(sql, &mut state)
+            .expect("identity statements should analyze")
+            .into_iter()
+            .filter(|violation| violation.rule_id == "chain-conflict")
+            .map(|violation| violation.reason)
+            .next()
+            .unwrap_or_default()
+    };
+    let parameters = |sql: &str| {
+        let mut state = setup_state();
+        engine
+            .analyze(sql, &mut state)
+            .expect("identity statements should analyze");
+        let Some(SequenceOverlay::Present(identity)) =
+            state.local.sequences.get(&object_id("public", "t_id_seq"))
+        else {
+            panic!("identity sequence 't_id_seq' should be present");
+        };
+        identity.parameters.clone()
+    };
+
+    // The column type drives the bounds; the column type is the synthetic
+    // `AS`, so only these three integer types can back an identity column.
+    let ascending = parameters(
+        "CREATE TABLE t (id smallint GENERATED ALWAYS AS IDENTITY (INCREMENT 2 START 5));",
+    );
+    assert_eq!(ascending.data_type, "smallint");
+    assert_eq!(ascending.increment, 2);
+    assert_eq!(ascending.start_value, 5);
+    assert_eq!(ascending.min_value, 1);
+    assert_eq!(ascending.max_value, i16::MAX as i64);
+
+    let bounded = parameters(
+        "CREATE TABLE t (id integer GENERATED BY DEFAULT AS IDENTITY (MINVALUE 3 MAXVALUE 900 START 10));",
+    );
+    assert_eq!(bounded.data_type, "integer");
+    assert_eq!(bounded.min_value, 3);
+    assert_eq!(bounded.max_value, 900);
+    assert_eq!(bounded.start_value, 10);
+
+    let descending =
+        parameters("CREATE TABLE t (id smallint GENERATED ALWAYS AS IDENTITY (INCREMENT -1));");
+    assert_eq!(descending.increment, -1);
+    assert_eq!(descending.min_value, i16::MIN as i64);
+    assert_eq!(descending.max_value, -1);
+    assert_eq!(descending.start_value, -1);
+
+    let duplicate_as =
+        reason("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY (AS smallint));");
+    assert!(
+        duplicate_as.contains("conflicting or redundant options")
+            && duplicate_as.contains("\"as\""),
+        "a written AS duplicates the column type: {duplicate_as}"
+    );
+    let bad_type = reason("CREATE TABLE t (id numeric GENERATED ALWAYS AS IDENTITY);");
+    assert!(
+        bad_type.contains("identity column type must be smallint, integer, or bigint"),
+        "only integer types can back an identity column: {bad_type}"
+    );
+}
+
+#[test]
+fn replacing_a_function_may_not_change_its_return_type() {
+    let engine = setup_engine();
+    let reason = |sql: &str| {
+        let mut state = setup_state();
+        engine
+            .analyze(sql, &mut state)
+            .expect("the statement should analyze")
+            .into_iter()
+            .filter(|violation| violation.rule_id == "chain-conflict")
+            .map(|violation| violation.reason)
+            .next()
+            .unwrap_or_default()
+    };
+    let setup = "CREATE FUNCTION work(integer) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT $1 $$;";
+
+    assert!(
+        reason(&format!(
+            "{setup}
+                 CREATE OR REPLACE FUNCTION work(integer) RETURNS text
+                     LANGUAGE sql AS $$ SELECT $1::text $$;"
+        ))
+        .contains("cannot change return type of existing function"),
+        "a replacement may not change the return type"
+    );
+    // The same signature with the same return type is the ordinary case.
+    assert_eq!(
+        reason(&format!(
+            "{setup}
+                 CREATE OR REPLACE FUNCTION work(integer) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT $1 + 1 $$;"
+        )),
+        ""
+    );
+}
+
+#[test]
+fn a_replacement_may_not_change_the_setof_flag() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION rows_out(integer) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT $1 $$;
+                 CREATE OR REPLACE FUNCTION rows_out(integer) RETURNS SETOF integer
+                     LANGUAGE sql AS $$ SELECT $1 $$;",
+            &mut state,
+        )
+        .expect("the statements should analyze");
+    let reason = conflict_reason(
+        &engine,
+        &mut state,
+        "CREATE OR REPLACE FUNCTION rows_out(integer) RETURNS SETOF integer
+                 LANGUAGE sql AS $$ SELECT $1 $$;",
+    );
+    assert!(
+        reason.contains("cannot change return type of existing function"),
+        "`proretset` is its own catalog column, so a set change is a return \
+             type change: {reason}"
+    );
+}
+
+#[test]
+fn a_replacement_may_not_change_the_record_row_descriptor() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION named_row(integer, OUT total integer)
+                     RETURNS record LANGUAGE sql AS $$ SELECT $1, $1 $$;",
+            &mut state,
+        )
+        .expect("the statement should analyze");
+    let reason = conflict_reason(
+        &engine,
+        &mut state,
+        "CREATE OR REPLACE FUNCTION named_row(integer, OUT total text)
+                 RETURNS record LANGUAGE sql AS $$ SELECT $1, $1::text $$;",
+    );
+    assert!(
+        reason.contains("row type defined by OUT parameters is different"),
+        "the OUT parameters are the row descriptor: {reason}"
+    );
+}
+
+#[test]
+fn a_replacement_may_not_rename_an_input_parameter() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION named_input(amount integer) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT amount $$;",
+            &mut state,
+        )
+        .expect("the statement should analyze");
+    let reason = conflict_reason(
+        &engine,
+        &mut state,
+        "CREATE OR REPLACE FUNCTION named_input(total integer) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT total $$;",
+    );
+    assert!(
+        reason.contains("cannot change name of input parameter \"amount\""),
+        "a named argument is part of the call syntax: {reason}"
+    );
+}
+
+#[test]
+fn a_replacement_may_give_an_unnamed_input_a_name() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION namable(integer) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT $1 $$;",
+            &mut state,
+        )
+        .expect("the statement should analyze");
+    engine
+        .analyze(
+            "CREATE OR REPLACE FUNCTION namable(amount integer) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT amount $$;",
+            &mut state,
+        )
+        .expect("naming a formerly unnamed parameter is allowed");
+    assert!(!state.evidence().iter().any(|record| record.code
+        == safe_migrate::_internal::analysis::evidence::EvidenceCode::UnmodeledState));
+}
+
+#[test]
+fn a_replacement_may_not_remove_a_parameter_default() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION defaulted(a integer DEFAULT 5) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT a $$;",
+            &mut state,
+        )
+        .expect("the statement should analyze");
+    let reason = conflict_reason(
+        &engine,
+        &mut state,
+        "CREATE OR REPLACE FUNCTION defaulted(a integer) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT a $$;",
+    );
+    assert!(
+        reason.contains("cannot remove parameter defaults from existing function"),
+        "a call that relied on the default would stop resolving: {reason}"
+    );
+}
+
+#[test]
+fn a_procedure_replacement_may_not_gain_output_parameters() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE PROCEDURE reports() LANGUAGE sql AS $$ SELECT 1 $$;",
+            &mut state,
+        )
+        .expect("the statement should analyze");
+    let reason = conflict_reason(
+        &engine,
+        &mut state,
+        "CREATE OR REPLACE PROCEDURE reports(OUT total integer)
+                 LANGUAGE sql AS $$ SELECT 1 $$;",
+    );
+    assert!(
+        reason.contains("cannot change whether a procedure has output parameters"),
+        "a procedure's `prorettype` is `void` unless it declares output \
+             parameters: {reason}"
+    );
+}
+
+#[test]
+fn a_baseline_replacement_compares_canonical_type_spellings() {
+    // The catalog reports `format_type`'s spelling while a migration may
+    // write the alias, and `int` is not the same text as `integer`.
+    let engine = setup_engine();
+    let mut cache = synced_cache();
+    let id = object_id("public", "spelled(integer)");
+    cache.functions.insert(
+        id.clone(),
+        FunctionState {
+            return_type: "integer".into(),
+            ..FunctionState::with_inputs(id.clone(), RoutineKind::Function, vec!["integer".into()])
+        },
+    );
+    let mut state = AnalysisState::new(cache.clone());
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE FUNCTION spelled(int) RETURNS int
+                     LANGUAGE sql AS $$ SELECT $1 + 1 $$;",
+        ),
+        "",
+        "a body-only replacement must not depend on how the type is spelled"
+    );
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE FUNCTION spelled(int) RETURNS text
+                     LANGUAGE sql AS $$ SELECT $1::text $$;",
+        )
+        .contains("cannot change return type"),
+        "a genuinely different type must still be refused"
+    );
+}
+
+#[test]
+fn a_returns_table_routine_can_be_replaced_when_its_row_descriptor_holds() {
+    let engine = setup_engine();
+    let mut state = synced_table_routine(&[("id", "integer"), ("name", "text")]);
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE FUNCTION rows() RETURNS TABLE(id int, name text)
+                     LANGUAGE sql AS $$ SELECT 1, ''::text $$;",
+        ),
+        "",
+        "the descriptor holds however the migration spells its types"
+    );
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE FUNCTION rows() RETURNS TABLE(id integer, name varchar)
+                     LANGUAGE sql AS $$ SELECT 1, ''::varchar $$;",
+        )
+        .contains("row type defined by OUT parameters is different"),
+        "the output types are the row descriptor, which cannot change"
+    );
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE FUNCTION rows() RETURNS TABLE(id integer, label text)
+                     LANGUAGE sql AS $$ SELECT 1, ''::text $$;",
+        )
+        .contains("row type defined by OUT parameters is different"),
+        "the output names are part of a multi-column row descriptor"
+    );
+}
+
+#[test]
+fn a_single_output_parameter_is_the_return_type_rather_than_a_descriptor() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION one_out(OUT total integer) LANGUAGE sql AS $$ SELECT 1 $$;",
+            &mut state,
+        )
+        .expect("the statement should analyze");
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE FUNCTION one_out(OUT amount int) LANGUAGE sql AS $$ SELECT 1 $$;",
+        ),
+        "",
+        "a single OUT parameter is `prorettype`, so its name is free"
+    );
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE FUNCTION one_out(OUT amount bigint) LANGUAGE sql AS $$ SELECT 1 $$;",
+        )
+        .contains("cannot change return type of existing function"),
+        "changing the single output type changes `prorettype`"
+    );
+}
+
+#[test]
+fn a_procedure_without_output_parameters_can_be_replaced_unchanged() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE PROCEDURE reports() LANGUAGE sql AS $$ SELECT 1 $$;",
+            &mut state,
+        )
+        .expect("the statement should analyze");
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE OR REPLACE PROCEDURE reports() LANGUAGE sql AS $$ SELECT 2 $$;",
+        ),
+        "",
+        "a procedure's `pg_get_function_result` is NULL, so `prorettype` is \
+             `void` on both sides"
+    );
+}
+
+#[test]
+fn an_aggregate_state_type_that_names_nothing_is_refused() {
+    // `pg_aggregate.c` resolves the state type against the catalog before it
+    // records anything, and the built-in type catalogue is complete, so an
+    // unscoped baseline proves the absence.
+    let engine = setup_engine();
+    let mut state = setup_state();
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE total(integer)
+                     (sfunc = my_transition, stype = no_such_type);",
+        )
+        .contains("type \"no_such_type\" does not exist"),
+        "a state type nobody has is refused the way PostgreSQL refuses it"
+    );
+}
+
+#[test]
+fn an_aggregate_support_function_is_not_declared_missing_from_the_catalog() {
+    // Synchronization never reads `pg_catalog`, so a built-in transition
+    // function such as `int4pl` is not in the modeled universe. Its absence
+    // there is not proof, so the statement must not be refused for it.
+    let engine = setup_engine();
+    let mut state = setup_state();
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE total(integer) (sfunc = int4pl, stype = integer);",
+        ),
+        "",
+        "a routine outside the synchronized scope cannot be proven missing"
+    );
+}
+
+#[test]
+fn a_transition_function_the_chain_dropped_is_not_a_name_in_use() {
+    // A tombstone is not a routine the aggregate can name; with an authoritative
+    // routine baseline, CREATE AGGREGATE refuses the missing support function.
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION public.gone_transition(integer, integer) RETURNS integer
+                     LANGUAGE sql AS $$ SELECT $1 $$;",
+            &mut state,
+        )
+        .expect("the transition function should be created");
+    engine
+        .analyze(
+            "DROP FUNCTION public.gone_transition(integer, integer);",
+            &mut state,
+        )
+        .expect("the transition function should be dropped");
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.total(integer)
+                     (sfunc = gone_transition, stype = integer);",
+        )
+        .contains("does not exist"),
+        "dropped transition function must be refused on authoritative routine catalog"
+    );
+}
+
+#[test]
+fn create_aggregate_validates_support_function_signatures_coercions_and_return_types() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION public.sfunc_bad_ret(integer, integer) RETURNS text
+                 LANGUAGE sql AS $$ SELECT ($1 + $2)::text $$;
+             CREATE FUNCTION public.sfunc_good(integer, integer) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT $1 + $2 $$;
+             CREATE FUNCTION public.sfunc_bigint(bigint, bigint) RETURNS bigint
+                 LANGUAGE sql AS $$ SELECT $1 + $2 $$;
+             CREATE PROCEDURE public.sfunc_proc(integer, integer)
+                 LANGUAGE sql AS $$ SELECT 1 $$;
+             CREATE FUNCTION public.combine_bad(integer, integer) RETURNS text
+                 LANGUAGE sql AS $$ SELECT 'x' $$;
+             CREATE FUNCTION public.serial_bad(internal) RETURNS text
+                 LANGUAGE sql AS $$ SELECT 'x' $$;
+             CREATE FUNCTION public.msfunc_good(bigint, integer) RETURNS bigint
+                 LANGUAGE sql AS $$ SELECT $1 + $2 $$;
+             CREATE FUNCTION public.minvfunc_good(bigint, integer) RETURNS bigint
+                 LANGUAGE sql AS $$ SELECT $1 - $2 $$;
+             CREATE FUNCTION public.mfinal_bad(bigint) RETURNS text
+                 LANGUAGE sql AS $$ SELECT $1::text $$;",
+            &mut state,
+        )
+        .unwrap();
+
+    // Wrong SFUNC return type -> conflict
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_bad_ret(integer) (sfunc = sfunc_bad_ret, stype = integer);",
+        )
+        .contains("return type of sfunc"),
+        "SFUNC returning text for STYPE integer must conflict"
+    );
+
+    // Wrong SFUNC signature -> conflict
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_bad_sig(text) (sfunc = sfunc_good, stype = integer);",
+        )
+        .contains("does not exist"),
+        "SFUNC with mismatched parameter types must conflict"
+    );
+
+    // Procedure used as SFUNC -> conflict
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_proc(integer) (sfunc = sfunc_proc, stype = integer);",
+        )
+        .contains("is a procedure"),
+        "procedure passed as SFUNC must conflict"
+    );
+
+    // Non-binary-coercible implicit cast (integer -> bigint) in SFUNC -> rejected (PG requires IsBinaryCoercible)
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_non_binary_coerced(integer) (sfunc = sfunc_bigint, stype = bigint);",
+        )
+        .contains("does not exist"),
+        "SFUNC requiring non-binary-coercible runtime cast (integer -> bigint) must conflict"
+    );
+
+    // Binary-coercible cast (varchar -> text) and schema-qualified SFUNC -> accepted without taint
+    engine
+        .analyze(
+            "CREATE FUNCTION public.sfunc_text(text, text) RETURNS text
+                 LANGUAGE sql AS $$ SELECT $1 || $2 $$;
+             CREATE FUNCTION public.sfunc_var(integer, VARIADIC integer[]) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT $1 $$;
+             CREATE DOMAIN public.my_score AS integer;",
+            &mut state,
+        )
+        .unwrap();
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_coerced(varchar) (sfunc = public.sfunc_text, stype = text);",
+        ),
+        "",
+        "SFUNC accepting text via binary-coercible varchar -> text with qualified name must succeed"
+    );
+    assert!(
+        !state.evidence().iter().any(|record| record.code
+            == safe_migrate::_internal::analysis::evidence::EvidenceCode::UnknownObjectState),
+        "qualified support function on authoritative catalog must not taint UnknownObjectState"
+    );
+
+    // PostgreSQL lookup_agg_function does not expand VARIADIC parameters:
+    // sfunc_var(integer, VARIADIC integer[]) rejects (integer, integer) but accepts (integer[]).
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_var(integer, integer) (sfunc = sfunc_var, stype = integer);",
+        )
+        .contains("does not exist"),
+        "VARIADIC support function must not expand across separate scalar aggregate inputs"
+    );
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_var_arr(integer[]) (sfunc = sfunc_var, stype = integer);",
+        ),
+        "",
+        "VARIADIC support function must match an aggregate taking the array parameter directly"
+    );
+
+    // Ordered-set aggregate with moving-aggregate MSTYPE -> conflict
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_os_moving(integer ORDER BY integer) (
+                 sfunc = sfunc_good,
+                 stype = integer,
+                 mstype = bigint,
+                 msfunc = msfunc_good,
+                 minvfunc = minvfunc_good
+             );",
+        )
+        .contains("moving-aggregate mode is not supported for ordered-set aggregates"),
+        "ordered-set aggregate with MSTYPE must conflict"
+    );
+
+    // Parameter type RoutineUsesType dependency: dropping domain used only as input param must conflict
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_domain_param(public.my_score) (sfunc = sfunc_good, stype = integer);",
+        ),
+        "",
+        "aggregate taking domain over integer with integer SFUNC must succeed"
+    );
+    assert!(
+        !conflict_reason(&engine, &mut state, "DROP DOMAIN public.my_score;").is_empty(),
+        "dropping a type used as an aggregate input parameter without CASCADE must conflict"
+    );
+
+    // COMBINEFUNC wrong return type -> conflict
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_bad_combine(integer)
+                 (sfunc = sfunc_good, stype = integer, combinefunc = combine_bad);",
+        )
+        .contains("return type of combinefunc"),
+        "COMBINEFUNC returning text for STYPE integer must conflict"
+    );
+
+    // SERIALFUNC with non-internal STYPE -> conflict
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_bad_serial_stype(integer)
+                 (sfunc = sfunc_good, stype = integer, serialfunc = serial_bad);",
+        )
+        .contains("transition data type is internal"),
+        "SERIALFUNC with non-internal STYPE must conflict"
+    );
+
+    // SERIALFUNC with wrong return type (even when STYPE = internal) -> conflict
+    engine
+        .analyze(
+            "CREATE FUNCTION public.sfunc_internal(internal, integer) RETURNS internal
+                 LANGUAGE sql AS $$ SELECT $1 $$;",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_bad_serial_ret(integer)
+                 (sfunc = sfunc_internal, stype = internal, serialfunc = serial_bad);",
+        )
+        .contains("return type of serialfunc"),
+        "SERIALFUNC not returning bytea must conflict"
+    );
+
+    // Moving-aggregate return type mismatch -> conflict
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_bad_mfinal(integer) (
+                 sfunc = sfunc_good,
+                 stype = integer,
+                 msfunc = msfunc_good,
+                 minvfunc = minvfunc_good,
+                 mstype = bigint,
+                 mfinalfunc = mfinal_bad
+             );",
+        )
+        .contains("moving-aggregate return type"),
+        "MFINALFUNC returning text when regular aggregate returns integer must conflict"
+    );
+
+    // Exact dependency tracking: DROP FUNCTION sfunc_text without CASCADE is blocked by agg_coerced
+    assert!(
+        !conflict_reason(
+            &engine,
+            &mut state,
+            "DROP FUNCTION public.sfunc_text(text, text);",
+        )
+        .is_empty(),
+        "dropping a support function used by an aggregate without CASCADE must conflict"
+    );
+}
+
+#[test]
+fn alter_procedure_options_are_applied_rather_than_dropped() {
+    use safe_migrate::_internal::model::function::{FunctionOverlay, SecurityMode};
+
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE PROCEDURE do_work() LANGUAGE sql SECURITY INVOKER AS $$ SELECT 1 $$;
+                 ALTER PROCEDURE do_work() SECURITY DEFINER;",
+            &mut state,
+        )
+        .expect("the statements should analyze");
+    assert!(
+        matches!(
+            state.local.functions.get(&object_id("public", "do_work()")),
+            Some(FunctionOverlay::Present(function)) if function.security == SecurityMode::Definer
+        ),
+        "ALTER PROCEDURE must apply the option it carries"
+    );
+}
+
+#[test]
+fn string_literal_function_bodies_do_not_taint_the_chain() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION get_v() RETURNS text LANGUAGE sql IMMUTABLE
+             AS $$ SELECT '1.0'::text; $$;",
+            &mut state,
+        )
+        .unwrap();
+
+    assert_eq!(state.confidence(), &Confidence::Exact);
+    assert!(
+        !state
+            .evidence()
+            .iter()
+            .any(|record| record.code == EvidenceCode::UnsupportedSemantics)
+    );
+    assert!(matches!(
+        state.local.functions.get(&object_id("public", "get_v()")),
+        Some(FunctionOverlay::Present(function))
+            if function.language == "sql" && function.volatility == Volatility::Immutable
+    ));
+}
+
+#[test]
+fn cascading_a_function_drop_covers_only_the_moved_name() {
+    let engine = setup_engine();
+    let state_after = |functions: &[&str], sql: &str| {
+        let mut cache = synced_cache();
+        cache.metadata.source_search_path = Some(vec!["public".to_string()]);
+        for ty in functions {
+            let id = object_id("public", &format!("f({ty})"));
+            cache.functions.insert(
+                id.clone(),
+                FunctionState {
+                    return_type: ty.to_string(),
+                    ..FunctionState::with_inputs(
+                        id.clone(),
+                        RoutineKind::Function,
+                        vec![ty.to_string()],
+                    )
+                },
+            );
+        }
+        let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+        engine.analyze(sql, &mut state).unwrap();
+        state
+    };
+    let view = object_id("public", "v");
+    let prefix = "CREATE TABLE t (a int);
+                      CREATE VIEW v AS SELECT a FROM t WHERE f(a + 1) > 0;";
+
+    // One overload survives, so the name-only reference may call it: the
+    // view is kept and the chain stops being exact.
+    let state = state_after(
+        &["integer", "text"],
+        &format!("{prefix} DROP FUNCTION f(integer) CASCADE;"),
+    );
+    assert!(
+        state.relation_is_present(&view),
+        "the view may call the surviving overload"
+    );
+    assert_eq!(state.local.confidence, Confidence::Tainted);
+
+    // The statement covers every overload, so the view is definitely gone.
+    let state = state_after(
+        &["integer", "text"],
+        &format!("{prefix} DROP FUNCTION f(integer), f(text) CASCADE;"),
+    );
+    assert!(!state.relation_is_present(&view));
+    assert_eq!(state.local.confidence, Confidence::Exact);
+
+    // A lone overload resolves, so the view is dropped as before.
+    let state = state_after(
+        &["integer"],
+        &format!("{prefix} DROP FUNCTION f(integer) CASCADE;"),
+    );
+    assert!(!state.relation_is_present(&view));
+    assert_eq!(state.local.confidence, Confidence::Exact);
+}
+
+#[test]
+fn cascading_a_type_drop_removes_typed_tables_and_routines() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    let tof = object_id("public", "tof");
+    engine
+        .analyze(
+            "CREATE TYPE ct AS (z int);
+                 CREATE TABLE tof OF ct;
+                 CREATE FUNCTION uses_ct(ct) RETURNS ct AS 'SELECT $1' LANGUAGE sql;
+                 DROP TYPE ct CASCADE;",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        !state.relation_is_present(&tof),
+        "a typed table is dropped whole by the cascade"
+    );
+    assert!(
+        !state.local.functions.iter().any(|(id, overlay)| {
+            matches!(overlay, FunctionOverlay::Present(_))
+                && DependencyGraph::split_routine_signature(id).1 == "uses_ct"
+        }),
+        "the routine naming the type in its signature goes with it"
+    );
+    let violations = engine
+        .analyze(
+            "CREATE TYPE ct AS (z int);
+                 CREATE TABLE tof OF ct;",
+            &mut state,
+        )
+        .unwrap();
+    assert_eq!(
+        violations
+            .iter()
+            .filter(|violation| violation.rule_id == "chain-conflict")
+            .count(),
+        0,
+        "both names must be free again: {violations:?}"
+    );
+}
+
+#[test]
+fn cascading_a_procedure_drop_applies_like_a_plain_drop() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    let violations = engine
+        .analyze(
+            "CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';
+                 DROP PROCEDURE p() CASCADE;",
+            &mut state,
+        )
+        .unwrap();
+    assert!(matches!(
+        state.local.functions.get(&object_id("public", "p()")),
+        Some(FunctionOverlay::Dropped)
+    ));
+    assert_eq!(
+        violations
+            .iter()
+            .filter(|violation| violation.rule_id == "chain-conflict")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn quoted_embedded_quote_type_resolves_in_function_signature() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    engine
+        .analyze(
+            r#"CREATE TYPE public."a""b" AS ENUM ('value');
+                   CREATE FUNCTION accepts_embedded(value public."a""b")
+                   RETURNS public."a""b" LANGUAGE sql AS $$ SELECT value $$;"#,
+            &mut state,
+        )
+        .unwrap();
+
+    let Some(FunctionOverlay::Present(function)) = state
+            .local
+            .functions
+            .values()
+            .find(|function| {
+                matches!(function, FunctionOverlay::Present(function) if function.id.name.starts_with("accepts_embedded("))
+            })
+        else {
+            panic!("embedded-quote function missing");
+        };
+    assert_eq!(
+        function.arg_type_ids,
+        vec![Some(object_id("public", "a\"b"))]
+    );
+    assert_eq!(function.return_type_id, Some(object_id("public", "a\"b")));
+}
+
+#[test]
+fn rename_type_updates_cached_routine_signatures_and_undo_restores_them() {
+    let engine = setup_engine();
+    let mut cache = synced_cache();
+    let type_id = object_id("public", "mood");
+    cache.types.insert(
+        type_id.clone(),
+        TypeState {
+            id: type_id,
+            generation: 0,
+            owner: object_id("", "postgres"),
+            kind: TypeKind::Enum {
+                variants: vec!["sad".into()],
+            },
+        },
+    );
+    let function_id = object_id("public", "accepts_mood(mood)");
+    cache.functions.insert(
+        function_id.clone(),
+        FunctionState {
+            return_type: "mood".into(),
+            ..FunctionState::with_inputs(
+                function_id.clone(),
+                safe_migrate::_internal::model::function::RoutineKind::Function,
+                vec!["mood".into()],
+            )
+        },
+    );
+    let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+
+    engine
+        .analyze(
+            "BEGIN; ALTER TYPE mood RENAME TO emotion; ROLLBACK;",
+            &mut state,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        state.local.functions.get(&function_id),
+        Some(FunctionOverlay::Present(function))
+            if function.arg_type_ids == vec![Some(object_id("public", "mood"))]
+                && function.return_type_id == Some(object_id("public", "mood"))
+    ));
+    assert!(
+        !state
+            .local
+            .functions
+            .contains_key(&object_id("public", "accepts_mood(emotion)"))
+    );
+}
+
+#[test]
+fn test_topology_function() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    engine
+        .analyze(
+            "CREATE FUNCTION fn(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';",
+            &mut state,
+        )
+        .unwrap();
+
+    let id = ObjectId::new("public", "fn(integer)");
+    assert!(state.local.functions.contains_key(&id));
+}
+
+#[test]
+fn test_topology_procedure() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    engine
+        .analyze(
+            "CREATE PROCEDURE p(int) AS '...' LANGUAGE plpgsql;",
+            &mut state,
+        )
+        .unwrap();
+
+    let id = ObjectId::new("public", "p(integer)");
+    assert!(state.local.functions.contains_key(&id));
+}
+
+#[test]
+fn test_state_drop_function_if_exists() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    assert_eq!(state.local.confidence, Confidence::Exact);
+    engine
+        .analyze("DROP FUNCTION IF EXISTS missing_func();", &mut state)
+        .unwrap();
+    assert_eq!(state.local.confidence, Confidence::Exact);
+}
+
+#[test]
+fn creating_a_new_function_taints_unmodeled_options() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    engine
+        .analyze(
+            "CREATE FUNCTION work() RETURNS integer LANGUAGE sql TRANSFORM FOR TYPE integer AS $$ SELECT 1 $$;",
+            &mut state,
+        )
+        .unwrap();
+
+    assert_eq!(state.local.confidence, Confidence::Tainted);
+    assert!(matches!(
+        state.local.functions.get(&object_id("public", "work()")),
+        Some(FunctionOverlay::Present(function))
+            if function.routine_kind
+                == RoutineKind::Function
+    ));
+}
+
+#[test]
+fn cached_aggregate_and_window_routines_reserve_the_shared_namespace() {
+    let engine = setup_engine();
+
+    for routine_kind in [RoutineKind::Aggregate, RoutineKind::Window] {
+        let mut cache = synced_cache();
+        let id = object_id("public", "work(integer)");
+        cache.functions.insert(
+            id.clone(),
+            FunctionState {
+                return_type: "integer".into(),
+                volatility: Volatility::Immutable,
+                language: "internal".into(),
+                ..FunctionState::with_inputs(id.clone(), routine_kind, vec!["integer".into()])
+            },
+        );
+        let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+
+        for sql in [
+            "CREATE FUNCTION work(integer) RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;",
+            "CREATE PROCEDURE work(integer) LANGUAGE sql AS $$ SELECT 1 $$;",
+        ] {
+            let violations = engine.analyze(sql, &mut state).unwrap();
+            assert!(violations.iter().any(|violation| {
+                violation.rule_id == "chain-conflict" && violation.reason.contains("already exists")
+            }));
+            assert_eq!(state.local.confidence, Confidence::Exact);
+        }
+    }
+}
+
+#[test]
+fn aggregate_and_window_lifecycles_use_the_shared_routine_state() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    engine
+        .analyze(
+            "CREATE AGGREGATE total(integer) (
+                    SFUNC = int4pl,
+                    STYPE = integer,
+                    INITCOND = '0'
+                );
+                ALTER AGGREGATE total(integer) RENAME TO combined;
+                DROP AGGREGATE combined(integer);",
+            &mut state,
+        )
+        .unwrap();
+    assert!(matches!(
+        state
+            .local
+            .functions
+            .get(&object_id("public", "combined(integer)")),
+        Some(FunctionOverlay::Dropped)
+    ));
+    assert_eq!(
+        state.local.confidence,
+        Confidence::Tainted,
+        "aggregate implementation details are intentionally not modeled"
+    );
+
+    engine
+        .analyze(
+            "CREATE FUNCTION ranked() RETURNS bigint
+                   AS 'window_row_number' LANGUAGE internal WINDOW;
+                 ALTER FUNCTION ranked() IMMUTABLE;",
+            &mut state,
+        )
+        .unwrap();
+    assert!(matches!(
+        state.local.functions.get(&object_id("public", "ranked()")),
+        Some(FunctionOverlay::Present(function))
+            if function.routine_kind == RoutineKind::Window
+                && function.volatility == Volatility::Immutable
+    ));
+    engine
+        .analyze("DROP FUNCTION ranked();", &mut state)
+        .unwrap();
+    assert!(matches!(
+        state.local.functions.get(&object_id("public", "ranked()")),
+        Some(FunctionOverlay::Dropped)
+    ));
+}
+
+#[test]
+fn create_aggregate_records_ordered_set_metadata() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    engine
+        .analyze(
+            "CREATE AGGREGATE public.pctl(double precision ORDER BY double precision) (
+                    SFUNC = float8pl,
+                    STYPE = double precision,
+                    FINALFUNC = float8pl
+                );",
+            &mut state,
+        )
+        .expect("the ordered-set aggregate should analyze");
+
+    let Some(FunctionOverlay::Present(aggregate)) = state.local.functions.get(&object_id(
+        "public",
+        "pctl(double precision,double precision)",
+    )) else {
+        panic!("the aggregate should be present");
+    };
+    let metadata = aggregate.aggregate.expect("aggregate metadata");
+    assert_eq!(
+        metadata.kind,
+        safe_migrate::_internal::model::aggregate::AggregateKind::OrderedSet
+    );
+    assert_eq!(metadata.direct_count, 1);
+}
+
+#[test]
+fn replacing_a_routine_cannot_change_function_window_or_aggregate_kind() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION work(integer) RETURNS integer
+                   LANGUAGE sql AS $$ SELECT $1 $$;",
+            &mut state,
+        )
+        .unwrap();
+
+    let window_conflict = engine
+        .analyze(
+            "CREATE OR REPLACE FUNCTION work(integer) RETURNS integer
+                   LANGUAGE sql WINDOW AS $$ SELECT $1 $$;",
+            &mut state,
+        )
+        .unwrap();
+    assert!(window_conflict.iter().any(|violation| {
+        violation.rule_id == "chain-conflict"
+            && violation.reason.contains("cannot change routine kind")
+    }));
+
+    let aggregate_conflict = engine
+        .analyze(
+            "CREATE OR REPLACE AGGREGATE work(integer) (
+                    SFUNC = int4pl,
+                    STYPE = integer
+                );",
+            &mut state,
+        )
+        .unwrap();
+    assert!(aggregate_conflict.iter().any(|violation| {
+        violation.rule_id == "chain-conflict"
+            && violation.reason.contains("cannot change routine kind")
+    }));
+}
+
+#[test]
+fn cached_aggregate_and_window_routines_accept_their_postgresql_commands() {
+    let engine = setup_engine();
+    let mut cache = synced_cache();
+    for (name, routine_kind) in [
+        ("total(integer)", RoutineKind::Aggregate),
+        ("ranked()", RoutineKind::Window),
+    ] {
+        let id = object_id("public", name);
+        cache.functions.insert(
+            id.clone(),
+            FunctionState {
+                return_type: "integer".into(),
+                language: "internal".into(),
+                ..FunctionState::with_inputs(
+                    id.clone(),
+                    routine_kind,
+                    if routine_kind == RoutineKind::Aggregate {
+                        vec!["integer".into()]
+                    } else {
+                        Vec::new()
+                    },
+                )
+            },
+        );
+    }
+    let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+
+    engine
+        .analyze(
+            "ALTER AGGREGATE total(integer) RENAME TO combined;
+                 ALTER FUNCTION ranked() IMMUTABLE;
+                 DROP AGGREGATE combined(integer);
+                 DROP FUNCTION ranked();",
+            &mut state,
+        )
+        .unwrap();
+
+    assert_eq!(state.local.confidence, Confidence::Exact);
+    assert!(matches!(
+        state
+            .local
+            .functions
+            .get(&object_id("public", "combined(integer)")),
+        Some(FunctionOverlay::Dropped)
+    ));
+    assert!(matches!(
+        state.local.functions.get(&object_id("public", "ranked()")),
+        Some(FunctionOverlay::Dropped)
+    ));
+}
+
+#[test]
+fn test_state_drop_procedure_if_exists() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    assert_eq!(state.local.confidence, Confidence::Exact);
+    engine
+        .analyze("DROP PROCEDURE IF EXISTS missing_proc();", &mut state)
+        .unwrap();
+    assert_eq!(state.local.confidence, Confidence::Exact);
+}
+
+#[test]
+fn guarded_routine_drop_still_rejects_the_wrong_routine_kind() {
+    let engine = setup_engine();
+    let routine_id = object_id("public", "work(integer)");
+
+    for (routine_kind, sql) in [
+        (
+            safe_migrate::_internal::model::function::RoutineKind::Function,
+            "DROP PROCEDURE IF EXISTS work(int);",
+        ),
+        (
+            safe_migrate::_internal::model::function::RoutineKind::Procedure,
+            "DROP FUNCTION IF EXISTS work(int);",
+        ),
+    ] {
+        let mut cache = crate::common::synced_cache();
+        cache.functions.insert(
+            routine_id.clone(),
+            FunctionState {
+                return_type: "void".into(),
+                ..FunctionState::with_inputs(
+                    routine_id.clone(),
+                    routine_kind,
+                    vec!["integer".into()],
+                )
+            },
+        );
+        let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+        let violations = engine.analyze(sql, &mut state).unwrap();
+
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.rule_id == "chain-conflict"),
+            "{sql} should reject the wrong routine kind"
+        );
+    }
+}
+
+#[test]
+fn routine_drop_lookup_outcomes_preserve_guarded_and_unknown_semantics() {
+    fn signature(schema: &str) -> FunctionSigFact {
+        FunctionSigFact {
+            name: QualifiedName::new(Some(Ident::new(schema, false)), Ident::new("work", false)),
+            params: vec!["integer".into()],
+        }
+    }
+
+    fn routine(kind: RoutineKind) -> FunctionState {
+        let id = object_id("public", "work(integer)");
+        FunctionState {
+            return_type: "void".into(),
+            ..FunctionState::with_inputs(id, kind, vec!["integer".into()])
+        }
+    }
+
+    let function_drop = |schema: &str, if_exists| {
+        Mutation::DropFunction(DropFunctionMutation {
+            signatures: vec![signature(schema)],
+            if_exists,
+            cascade: false,
+        })
+    };
+    let procedure_drop = |schema: &str, if_exists| {
+        Mutation::DropProcedure(DropProcedureMutation {
+            signatures: vec![signature(schema)],
+            if_exists,
+            cascade: false,
+        })
+    };
+    let aggregate_drop = |schema: &str, if_exists| {
+        Mutation::DropAggregate(DropAggregateMutation {
+            signatures: vec![signature(schema)],
+            if_exists,
+            cascade: false,
+        })
+    };
+
+    for (kind, drop) in [
+        (RoutineKind::Procedure, function_drop("public", true)),
+        (RoutineKind::Function, procedure_drop("public", true)),
+    ] {
+        let mut cache = synced_cache();
+        cache
+            .functions
+            .insert(object_id("public", "work(integer)"), routine(kind));
+        let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+        assert!(matches!(
+            state.apply(&drop, None),
+            MutationResult::Conflict { .. }
+        ));
+        assert_eq!(state.local.confidence, Confidence::Exact);
+    }
+
+    let mut wrong_kind_cache = synced_cache();
+    wrong_kind_cache.functions.insert(
+        object_id("public", "work(integer)"),
+        routine(RoutineKind::Function),
+    );
+    let mut wrong_kind_state =
+        crate::_internal::analysis::state::AnalysisState::new(wrong_kind_cache);
+    assert!(matches!(
+        wrong_kind_state.apply(&aggregate_drop("public", true), None),
+        MutationResult::Conflict { .. }
+    ));
+    assert_eq!(wrong_kind_state.local.confidence, Confidence::Exact);
+
+    for drop in [
+        function_drop("public", true),
+        procedure_drop("public", true),
+        aggregate_drop("public", true),
+    ] {
+        let mut state = setup_state();
+        assert_eq!(state.apply(&drop, None), MutationResult::NoOp);
+        assert_eq!(state.local.confidence, Confidence::Exact);
+    }
+
+    for drop in [
+        function_drop("tenant", false),
+        procedure_drop("tenant", false),
+        aggregate_drop("tenant", false),
+    ] {
+        let mut cache = synced_cache();
+        cache.metadata.schemas = Some(vec!["public".into()]);
+        let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+        assert_eq!(
+            state.apply(&drop, None),
+            MutationResult::Unresolved(EvidenceCode::UnknownObjectState)
+        );
+        assert_eq!(state.local.confidence, Confidence::Tainted);
+    }
+
+    let mut cache = synced_cache();
+    cache.metadata.schemas = Some(vec!["public".into()]);
+    let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+    assert_eq!(
+        state.apply(&function_drop("tenant", true), None),
+        MutationResult::Unresolved(EvidenceCode::UnknownObjectState)
+    );
+    assert_eq!(state.local.confidence, Confidence::Tainted);
+    assert_eq!(
+        state.apply(&aggregate_drop("tenant", true), None),
+        MutationResult::Unresolved(EvidenceCode::UnknownObjectState)
+    );
+    assert_eq!(state.local.confidence, Confidence::Tainted);
+}
+
+#[test]
+fn procedure_kind_and_lifecycle_are_enforced_within_the_chain() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    engine
+        .analyze(
+            "CREATE PROCEDURE work() LANGUAGE sql AS $$ SELECT 1 $$;",
+            &mut state,
+        )
+        .unwrap();
+    let id = object_id("public", "work()");
+    let Some(FunctionOverlay::Present(routine)) = state.local.functions.get(&id) else {
+        panic!("procedure missing");
+    };
+    assert_eq!(
+        routine.routine_kind,
+        safe_migrate::_internal::model::function::RoutineKind::Procedure
+    );
+
+    let wrong_kind = engine
+        .analyze("ALTER FUNCTION work() IMMUTABLE;", &mut state)
+        .unwrap();
+    assert!(
+        wrong_kind
+            .iter()
+            .any(|violation| violation.rule_id == "chain-conflict")
+    );
+
+    engine
+        .analyze("DROP PROCEDURE work();", &mut state)
+        .unwrap();
+    let after_drop = engine
+        .analyze("ALTER PROCEDURE work() RENAME TO renamed_work;", &mut state)
+        .unwrap();
+    assert!(
+        after_drop
+            .iter()
+            .any(|violation| violation.rule_id == "chain-conflict")
+    );
+}
+
+#[test]
+fn an_unknown_subscription_parameter_is_rejected() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    state.pg_version_num = Some(180_006);
+    let violations = engine
+        .analyze(
+            "CREATE SUBSCRIPTION s CONNECTION 'host=publisher.invalid' \
+                 PUBLICATION p WITH (not_a_parameter = true);",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.rule_id == "chain-conflict")
+    );
+}
+
+#[test]
+fn test_state_alter_function_updates_volatility_and_identity() {
+    use safe_migrate::_internal::model::function::{FunctionOverlay, Volatility};
+
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+            &mut state,
+        )
+        .unwrap();
+    engine
+        .analyze("ALTER FUNCTION f() IMMUTABLE;", &mut state)
+        .unwrap();
+
+    let Some(FunctionOverlay::Present(function)) =
+        state.local.functions.get(&object_id("public", "f()"))
+    else {
+        panic!("function should remain present after volatility change");
+    };
+    assert_eq!(function.volatility, Volatility::Immutable);
+
+    engine
+        .analyze("ALTER FUNCTION f() RENAME TO g;", &mut state)
+        .unwrap();
+    assert!(
+        !state
+            .local
+            .functions
+            .contains_key(&object_id("public", "f()"))
+    );
+    assert!(matches!(
+        state.local.functions.get(&object_id("public", "g()")),
+        Some(FunctionOverlay::Present(_))
+    ));
+}
+
+#[test]
+fn create_sequence_applies_all_catalog_parameters() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE UNLOGGED SEQUENCE public.parameterized_seq AS integer \
+                 INCREMENT BY -3 MINVALUE -99 MAXVALUE -3 START WITH -3 CACHE 7 CYCLE;",
+            &mut state,
+        )
+        .unwrap();
+
+    let id = object_id("public", "parameterized_seq");
+    let Some(SequenceOverlay::Present(sequence)) = state.local.sequences.get(&id) else {
+        panic!("sequence was not created");
+    };
+    assert_eq!(sequence.parameters.data_type, "integer");
+    assert_eq!(sequence.parameters.increment, -3);
+    assert_eq!(sequence.parameters.min_value, -99);
+    assert_eq!(sequence.parameters.max_value, -3);
+    assert_eq!(sequence.parameters.start_value, -3);
+    assert_eq!(sequence.parameters.cache_size, 7);
+    assert!(sequence.parameters.cycle);
+    assert_eq!(
+        sequence.parameters.persistence,
+        safe_migrate::_internal::model::sequence::SequencePersistence::Unlogged
+    );
+}
+
+#[test]
+fn test_drop_function_cascade_removes_dependent_trigger() {
+    use safe_migrate::_internal::model::function::FunctionOverlay;
+    use safe_migrate::_internal::model::trigger::TriggerOverlay;
+
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "
+                CREATE TABLE target (id integer);
+                CREATE FUNCTION compute_trigger() RETURNS trigger
+                    LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+                CREATE TRIGGER compute_row AFTER INSERT ON target
+                    EXECUTE FUNCTION compute_trigger();
+                DROP FUNCTION compute_trigger() CASCADE;
+                ",
+            &mut state,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        state
+            .local
+            .functions
+            .get(&object_id("public", "compute_trigger()")),
+        Some(FunctionOverlay::Dropped)
+    ));
+    assert!(matches!(
+        state.local.triggers.values().next(),
+        Some(TriggerOverlay::Dropped)
+    ));
+}
+
+#[test]
+fn test_variadic_function_drop_normalizes_array_alias() {
+    use safe_migrate::_internal::model::function::{FunctionOverlay, FunctionState};
+
+    let engine = setup_engine();
+    let function_id = object_id("public", "f_safe(integer[])");
+    let mut cache = synced_cache();
+    cache.functions.insert(
+        function_id.clone(),
+        FunctionState {
+            return_type: "integer".to_string(),
+            arg_type_ids: vec![None],
+            ..FunctionState::with_inputs(
+                function_id.clone(),
+                safe_migrate::_internal::model::function::RoutineKind::Function,
+                vec!["integer[]".to_string()],
+            )
+        },
+    );
+    let mut state = crate::_internal::analysis::state::AnalysisState::new(cache);
+    engine
+        .analyze("DROP FUNCTION f_safe(VARIADIC INT[]);", &mut state)
+        .unwrap();
+
+    assert!(matches!(
+        state.local.functions.get(&function_id),
+        Some(FunctionOverlay::Dropped)
+    ));
+}
+
+#[test]
+fn routine_identity_ignores_type_spelling() {
+    for (first, second) in [
+        ("text", "pg_catalog.text"),
+        ("int", "pg_catalog.int4"),
+        ("varchar", "pg_catalog.varchar"),
+    ] {
+        let engine = setup_engine();
+        let mut state = setup_state();
+        let findings = engine
+                .analyze(
+                    &format!(
+                        "CREATE FUNCTION probe(a {first}) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+                         CREATE FUNCTION probe(a {second}) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;"
+                    ),
+                    &mut state,
+                )
+                .unwrap();
+
+        assert!(
+            findings.iter().any(|finding| {
+                finding.rule_id == "chain-conflict" && finding.reason.contains("already exists")
+            }),
+            "probe({first}) and probe({second}) are one routine: {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn routine_identity_ignores_schema_qualification_of_a_user_type() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    let findings = engine
+            .analyze(
+                "CREATE SCHEMA sm_ident;
+                 CREATE TYPE sm_ident.mood AS ENUM ('sad');
+                 SET search_path TO sm_ident, public;
+                 CREATE FUNCTION probe(a mood) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+                 CREATE FUNCTION probe(a sm_ident.mood) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;",
+                &mut state,
+            )
+            .unwrap();
+    assert!(
+        findings.iter().any(|finding| {
+            finding.rule_id == "chain-conflict" && finding.reason.contains("already exists")
+        }),
+        "both spellings resolve to sm_ident.mood: {findings:?}"
+    );
+}
+
+#[test]
+fn distinct_custom_types_are_not_collapsed_into_one_signature() {
+    // An unresolved custom type renders to nothing, so without care these
+    // two different signatures would both become `probe()`.
+    let engine = setup_engine();
+    let mut state = setup_state();
+    let findings = engine
+        .analyze(
+            "CREATE TYPE alpha_t AS ENUM ('a');
+                 CREATE TYPE beta_t AS ENUM ('b');
+                 CREATE FUNCTION probe(a alpha_t) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+                 CREATE FUNCTION probe(a beta_t) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;",
+            &mut state,
+        )
+        .unwrap();
+
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.rule_id == "chain-conflict"),
+        "distinct argument types are distinct routines: {findings:?}"
+    );
+}
+
+#[test]
+fn create_aggregate_validates_moving_aggregate_options_and_modifier_flags() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+
+    let valid = engine
+        .analyze(
+            "CREATE FUNCTION public.my_sfunc(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1 + $2';
+             CREATE FUNCTION public.my_minv(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1 - $2';
+             CREATE AGGREGATE public.moving_sum(int) (
+                 sfunc = my_sfunc,
+                 stype = int,
+                 msfunc = my_sfunc,
+                 minvfunc = my_minv,
+                 mstype = int,
+                 mfinalfunc_modify = read_only,
+                 parallel = safe
+             );",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        !valid.iter().any(|v| v.rule_id == "chain-conflict"),
+        "valid moving aggregate with mfinalfunc_modify = read_only must not conflict: {valid:?}"
+    );
+
+    let bad_mstype = engine
+        .analyze(
+            "CREATE AGGREGATE public.bad_moving(int) (
+                 sfunc = my_sfunc,
+                 stype = int,
+                 msfunc = my_sfunc,
+                 minvfunc = my_minv,
+                 mstype = no_such_moving_type
+             );",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        bad_mstype.iter().any(|v| {
+            v.rule_id == "chain-conflict"
+                && v.reason
+                    .contains("type \"no_such_moving_type\" does not exist")
+        }),
+        "nonexistent mstype must conflict: {bad_mstype:?}"
+    );
+
+    let missing_minv = engine
+        .analyze(
+            "CREATE AGGREGATE public.missing_minv(int) (
+                 sfunc = my_sfunc,
+                 stype = int,
+                 msfunc = my_sfunc,
+                 mstype = int
+             );",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        missing_minv.iter().any(|v| {
+            v.rule_id == "chain-conflict"
+                && v.reason
+                    .contains("aggregate minvfunc must be specified when mstype is specified")
+        }),
+        "mstype without minvfunc must conflict: {missing_minv:?}"
+    );
+}
+
+#[test]
+fn alter_and_drop_routine_dispatch_across_functions_procedures_and_aggregates() {
+    let engine = setup_engine();
+    let mut state = crate::_internal::analysis::state::AnalysisState::new(synced_cache());
+
+    let findings = engine
+        .analyze(
+            "CREATE FUNCTION public.r_fn(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1';
+             ALTER ROUTINE public.r_fn(int, int) IMMUTABLE;
+             ALTER ROUTINE public.r_fn(int, int) RENAME TO r_fn2;
+             CREATE PROCEDURE public.r_proc(int) LANGUAGE sql AS 'SELECT $1';
+             ALTER ROUTINE public.r_proc(int) RENAME TO r_proc2;
+             CREATE AGGREGATE public.r_agg(int) (sfunc = r_fn2, stype = int);
+             ALTER ROUTINE public.r_agg(int) RENAME TO r_agg2;
+             DROP ROUTINE public.r_agg2(int);
+             DROP ROUTINE public.r_fn2(int, int), public.r_proc2(int);",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        !findings.iter().any(|v| v.rule_id == "chain-conflict"),
+        "valid ALTER/DROP ROUTINE statements must not conflict: {findings:?}"
+    );
+
+    let mut agg_opt_state = crate::_internal::analysis::state::AnalysisState::new(synced_cache());
+    let agg_opt_findings = engine
+        .analyze(
+            "CREATE FUNCTION public.agg_sf(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1 + $2';
+             CREATE AGGREGATE public.agg_test(int) (sfunc = agg_sf, stype = int);
+             ALTER ROUTINE public.agg_test(int) IMMUTABLE;",
+            &mut agg_opt_state,
+        )
+        .unwrap();
+    assert!(
+        agg_opt_findings.iter().any(|v| {
+            v.rule_id == "chain-conflict" && v.reason.contains("is an aggregate function")
+        }),
+        "ALTER ROUTINE option changes on aggregates must conflict: {agg_opt_findings:?}"
+    );
+}
+
+#[test]
+fn create_aggregate_tracks_dependencies_and_validates_or_replace_and_hypothetical_args() {
+    let engine = setup_engine();
+    let mut state = crate::_internal::analysis::state::AnalysisState::new(synced_cache());
+
+    let dep_block = engine
+        .analyze(
+            "CREATE TYPE public.agg_state_t AS (total int);
+             CREATE FUNCTION public.agg_step(public.agg_state_t, int) RETURNS public.agg_state_t LANGUAGE sql AS 'SELECT $1';
+             CREATE AGGREGATE public.custom_agg(int) (sfunc = agg_step, stype = public.agg_state_t);
+             DROP FUNCTION public.agg_step(public.agg_state_t, int);",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        dep_block.iter().any(|v| {
+            v.rule_id == "chain-conflict"
+                && v.reason
+                    .contains("is required by routine 'public.custom_agg(integer)'")
+        }),
+        "dropping support function of an active aggregate without CASCADE must conflict: {dep_block:?}"
+    );
+
+    let mut type_state = crate::_internal::analysis::state::AnalysisState::new(synced_cache());
+    engine
+        .analyze(
+            "CREATE TYPE public.agg_state_t AS (total int);
+             CREATE FUNCTION public.agg_step(public.agg_state_t, int) RETURNS public.agg_state_t LANGUAGE sql AS 'SELECT $1';
+             CREATE AGGREGATE public.custom_agg(int) (sfunc = agg_step, stype = public.agg_state_t);",
+            &mut type_state,
+        )
+        .unwrap();
+    assert!(
+        type_state
+            .local
+            .graph
+            .routines_for_type(&object_id("public", "agg_state_t"))
+            .iter()
+            .any(|edge| edge.dependent == object_id("public", "custom_agg(integer)")),
+        "custom_agg(integer) must record a RoutineUsesType edge on public.agg_state_t"
+    );
+    let type_block = engine
+        .analyze("DROP TYPE public.agg_state_t;", &mut type_state)
+        .unwrap();
+    assert!(
+        type_block.iter().any(|v| v.rule_id == "chain-conflict"),
+        "dropping state type of an active aggregate without CASCADE must conflict: {type_block:?}"
+    );
+
+    let mut hyp_state = crate::_internal::analysis::state::AnalysisState::new(synced_cache());
+    let hyp_conflict = engine
+        .analyze(
+            "CREATE FUNCTION public.hyp_sf(internal, int, text) RETURNS internal LANGUAGE internal AS ' ordered_set_transition_multi ';
+             CREATE FUNCTION public.hyp_ff(internal, VARIADIC \"any\") RETURNS bigint LANGUAGE internal AS ' rank_final ';
+             CREATE AGGREGATE public.bad_hyp(int ORDER BY text) (
+                 sfunc = hyp_sf,
+                 stype = internal,
+                 finalfunc = hyp_ff,
+                 hypothetical
+             );",
+            &mut hyp_state,
+        )
+        .unwrap();
+    assert!(
+        hyp_conflict.iter().any(|v| {
+            v.rule_id == "chain-conflict"
+                && v.reason.contains(
+                    "a hypothetical-set aggregate must have direct arguments matching its aggregated arguments"
+                )
+        }),
+        "mismatched hypothetical direct arguments must conflict: {hyp_conflict:?}"
+    );
+
+    let mut replace_state = crate::_internal::analysis::state::AnalysisState::new(synced_cache());
+    let init_agg = engine
+        .analyze(
+            "CREATE FUNCTION public.rep_os_sf1(int, int, int) RETURNS int LANGUAGE sql AS 'SELECT $1';
+             CREATE FUNCTION public.rep_os_sf1(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1';
+             CREATE FUNCTION public.rep_os_ff1(int, int, int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION public.rep_os_ff1(int, int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE AGGREGATE public.rep_agg(int ORDER BY int, int) (
+                 sfunc = rep_os_sf1,
+                 stype = int,
+                 finalfunc = rep_os_ff1
+             );",
+            &mut replace_state,
+        )
+        .unwrap();
+    assert!(
+        !init_agg.iter().any(|v| v.rule_id == "chain-conflict"),
+        "initial ordered-set aggregate must apply cleanly: {init_agg:?}"
+    );
+    let replace_conflict = engine
+        .analyze(
+            "CREATE OR REPLACE AGGREGATE public.rep_agg(int, int ORDER BY int) (
+                 sfunc = rep_os_sf1,
+                 stype = int,
+                 finalfunc = rep_os_ff1
+             );",
+            &mut replace_state,
+        )
+        .unwrap();
+    assert!(
+        replace_conflict.iter().any(|v| {
+            v.rule_id == "chain-conflict"
+                && v.reason
+                    .contains("cannot change number of direct arguments of an aggregate function")
+        }),
+        "changing direct argument count in CREATE OR REPLACE AGGREGATE must conflict: {replace_conflict:?}"
+    );
+}
+
+#[test]
+fn atomic_routine_bodies_track_relation_column_routine_and_type_dependencies() {
+    let engine = setup_engine();
+    let mut state = crate::_internal::analysis::state::AnalysisState::new(synced_cache());
+    engine
+        .analyze(
+            "CREATE TYPE public.atomic_status AS ENUM ('active', 'closed');
+             CREATE TABLE public.atomic_users (id int PRIMARY KEY, email text, phone text);
+             CREATE FUNCTION public.atomic_helper(int) RETURNS int
+                 BEGIN ATOMIC RETURN $1 + 1; END;
+             CREATE FUNCTION public.atomic_lookup(uid int) RETURNS text
+                 BEGIN ATOMIC
+                     SELECT u.email
+                     FROM public.atomic_users u
+                     WHERE u.id = public.atomic_helper(uid)
+                       AND 'active'::public.atomic_status = 'active'::public.atomic_status;
+                 END;",
+            &mut state,
+        )
+        .unwrap();
+
+    let mut drop_tbl_state = state.clone();
+    let drop_tbl = engine
+        .analyze("DROP TABLE public.atomic_users;", &mut drop_tbl_state)
+        .unwrap();
+    assert!(
+        drop_tbl.iter().any(|v| v.rule_id == "chain-conflict"),
+        "dropping table referenced by atomic function without CASCADE must conflict: {drop_tbl:?}"
+    );
+
+    let mut drop_col_state = state.clone();
+    let drop_col = engine
+        .analyze(
+            "ALTER TABLE public.atomic_users DROP COLUMN email;",
+            &mut drop_col_state,
+        )
+        .unwrap();
+    assert!(
+        drop_col.iter().any(|v| v.rule_id == "chain-conflict"),
+        "dropping column referenced by atomic function without CASCADE must conflict: {drop_col:?}"
+    );
+
+    let mut drop_unreferenced_col_state = state.clone();
+    let drop_unreferenced_col = engine
+        .analyze(
+            "ALTER TABLE public.atomic_users DROP COLUMN phone;",
+            &mut drop_unreferenced_col_state,
+        )
+        .unwrap();
+    assert!(
+        !drop_unreferenced_col
+            .iter()
+            .any(|v| v.rule_id == "chain-conflict"),
+        "dropping unreferenced column must succeed: {drop_unreferenced_col:?}"
+    );
+
+    let mut drop_fn_state = state.clone();
+    let drop_fn = engine
+        .analyze(
+            "DROP FUNCTION public.atomic_helper(int);",
+            &mut drop_fn_state,
+        )
+        .unwrap();
+    assert!(
+        drop_fn.iter().any(|v| v.rule_id == "chain-conflict"),
+        "dropping routine referenced by atomic function without CASCADE must conflict: {drop_fn:?}"
+    );
+
+    let mut drop_type_state = state.clone();
+    let drop_type = engine
+        .analyze("DROP TYPE public.atomic_status;", &mut drop_type_state)
+        .unwrap();
+    assert!(
+        drop_type.iter().any(|v| v.rule_id == "chain-conflict"),
+        "dropping type cast inside atomic function without CASCADE must conflict: {drop_type:?}"
+    );
+
+    let mut cascade_col_state = state.clone();
+    let cascade_col = engine
+        .analyze(
+            "ALTER TABLE public.atomic_users DROP COLUMN email CASCADE;",
+            &mut cascade_col_state,
+        )
+        .unwrap();
+    assert!(
+        !cascade_col.iter().any(|v| v.rule_id == "chain-conflict"),
+        "DROP COLUMN CASCADE must drop dependent atomic function: {cascade_col:?}"
+    );
+    assert!(matches!(
+        cascade_col_state
+            .local
+            .functions
+            .get(&object_id("public", "atomic_lookup(integer)")),
+        Some(safe_migrate::_internal::model::function::FunctionOverlay::Dropped)
+    ));
+}
+
+#[test]
+fn routine_options_owner_extension_and_support_dependencies_match_postgresql() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    state.local.roles_known = true;
+    state.local.roles.insert(
+        object_id("", "app_owner"),
+        safe_migrate::_internal::model::role::RoleOverlay::Present(
+            safe_migrate::_internal::model::role::RoleState {
+                id: object_id("", "app_owner"),
+                can_login: true,
+                is_superuser: false,
+                inherits: true,
+                member_of: Vec::new(),
+                can_administer_membership: Vec::new(),
+                can_inherit_from: Vec::new(),
+                can_set_role_to: Vec::new(),
+            },
+        ),
+    );
+    state.local.extensions.insert(
+        "pg_trgm".to_string(),
+        safe_migrate::_internal::model::extension::ExtensionOverlay::Present(
+            safe_migrate::_internal::model::extension::ExtensionState {
+                name: "pg_trgm".to_string(),
+                schema: Some("public".to_string()),
+                version: Some("1.6".to_string()),
+                relocatable: Some(true),
+                owner: object_id("", "postgres"),
+                members: Default::default(),
+                members_complete: true,
+                config_tables: Vec::new(),
+                generation: 0,
+            },
+        ),
+    );
+
+    let violations = engine
+        .analyze(
+            "CREATE FUNCTION public.my_support(internal) RETURNS internal LANGUAGE internal AS 'generate_series_int4_support';
+             CREATE FUNCTION public.set_fn() RETURNS SETOF int LANGUAGE sql
+                 COST 50 ROWS 25 PARALLEL SAFE SUPPORT public.my_support
+                 SET search_path = public RESET search_path RESET ALL
+                 AS 'SELECT 1';
+             ALTER FUNCTION public.set_fn() OWNER TO app_owner;
+             ALTER FUNCTION public.set_fn() DEPENDS ON EXTENSION pg_trgm;
+             ALTER FUNCTION public.set_fn() NO DEPENDS ON EXTENSION pg_trgm;
+             CREATE PROCEDURE public.cfg_proc() LANGUAGE sql
+                 SET work_mem = '4MB' RESET work_mem RESET ALL
+                 AS 'SELECT 1';
+             ALTER PROCEDURE public.cfg_proc() OWNER TO app_owner;
+             ALTER PROCEDURE public.cfg_proc() DEPENDS ON EXTENSION pg_trgm;
+             ALTER PROCEDURE public.cfg_proc() NO DEPENDS ON EXTENSION pg_trgm;
+             CREATE AGGREGATE public.owned_agg(int) (sfunc = int4pl, stype = int);
+             ALTER AGGREGATE public.owned_agg(int) OWNER TO app_owner;
+             ALTER ROUTINE public.owned_agg(int) DEPENDS ON EXTENSION pg_trgm;",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        !violations.iter().any(|v| v.rule_id == "chain-conflict"),
+        "valid routine options, owners, and extension deps must apply cleanly: {violations:?}"
+    );
+
+    let mut drop_support_state = state.clone();
+    let drop_support = engine
+        .analyze(
+            "DROP FUNCTION public.my_support(internal);",
+            &mut drop_support_state,
+        )
+        .unwrap();
+    assert!(
+        drop_support.iter().any(|v| v.rule_id == "chain-conflict"),
+        "dropping support function without CASCADE must conflict: {drop_support:?}"
+    );
+
+    for invalid_sql in [
+        "CREATE PROCEDURE public.bad_proc() LANGUAGE sql IMMUTABLE AS 'SELECT 1';",
+        "ALTER PROCEDURE public.cfg_proc() STRICT;",
+        "CREATE FUNCTION public.bad_cost() RETURNS int LANGUAGE sql COST 0 AS 'SELECT 1';",
+        "CREATE FUNCTION public.neg_cost() RETURNS int LANGUAGE sql COST -5 AS 'SELECT 1';",
+        "CREATE FUNCTION public.bad_rows() RETURNS int LANGUAGE sql ROWS 10 AS 'SELECT 1';",
+        "ALTER FUNCTION public.set_fn() ROWS 0;",
+        "CREATE FUNCTION public.bad_par() RETURNS int LANGUAGE sql PARALLEL bogus AS 'SELECT 1';",
+        "ALTER FUNCTION public.set_fn() OWNER TO missing_role;",
+        "ALTER PROCEDURE public.cfg_proc() OWNER TO missing_role;",
+        "ALTER AGGREGATE public.owned_agg(int) OWNER TO missing_role;",
+        "ALTER FUNCTION public.set_fn() DEPENDS ON EXTENSION missing_ext;",
+    ] {
+        let mut s = state.clone();
+        let v = engine.analyze(invalid_sql, &mut s).unwrap();
+        assert!(
+            v.iter().any(|finding| finding.rule_id == "chain-conflict"),
+            "expected chain-conflict for `{invalid_sql}`, got: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn drop_aggregate_enforces_and_cascades_dependent_atomic_routines() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    let violations = engine
+        .analyze(
+            "CREATE FUNCTION public.agg_add(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1 + $2';
+             CREATE AGGREGATE public.agg_sum(int) (sfunc = agg_add, stype = int);
+             CREATE FUNCTION public.uses_agg(v int) RETURNS int
+                 BEGIN ATOMIC
+                     SELECT public.agg_sum(v);
+                 END;",
+            &mut state,
+        )
+        .unwrap();
+    assert!(
+        !violations.iter().any(|v| v.rule_id == "chain-conflict"),
+        "setup should not conflict: {violations:?}"
+    );
+
+    let mut restrict_state = state.clone();
+    let restrict_v = engine
+        .analyze("DROP AGGREGATE public.agg_sum(int);", &mut restrict_state)
+        .unwrap();
+    assert!(
+        restrict_v.iter().any(|v| v.rule_id == "chain-conflict"),
+        "DROP AGGREGATE without CASCADE must conflict when an atomic routine depends on it: {restrict_v:?}"
+    );
+
+    let mut cascade_state = state.clone();
+    let cascade_v = engine
+        .analyze(
+            "DROP AGGREGATE public.agg_sum(int) CASCADE;",
+            &mut cascade_state,
+        )
+        .unwrap();
+    assert!(
+        !cascade_v.iter().any(|v| v.rule_id == "chain-conflict"),
+        "DROP AGGREGATE CASCADE must drop dependent routine cleanly: {cascade_v:?}"
+    );
+    assert!(matches!(
+        cascade_state
+            .local
+            .functions
+            .get(&object_id("public", "uses_agg(integer)")),
+        Some(safe_migrate::_internal::model::function::FunctionOverlay::Dropped)
+    ));
+}
+
+#[test]
+fn routine_options_sql_body_dependencies_and_builtin_pg_catalog_guards() {
+    let engine = setup_engine();
+    let mut cache = synced_cache();
+    cache.roles.insert(
+        object_id("", "app_role"),
+        safe_migrate::_internal::model::role::RoleState {
+            id: object_id("", "app_role"),
+            can_login: false,
+            is_superuser: false,
+            inherits: true,
+            member_of: Vec::new(),
+            can_administer_membership: Vec::new(),
+            can_inherit_from: Vec::new(),
+            can_set_role_to: Vec::new(),
+        },
+    );
+    cache.extensions.insert(
+        "pg_trgm".to_string(),
+        safe_migrate::_internal::model::extension::ExtensionState {
+            name: "pg_trgm".to_string(),
+            schema: Some("public".to_string()),
+            version: Some("1.6".to_string()),
+            relocatable: Some(true),
+            owner: object_id("", "postgres"),
+            members: Default::default(),
+            members_complete: true,
+            config_tables: Vec::new(),
+            generation: 0,
+        },
+    );
+    let mut state = AnalysisState::new(cache.clone());
+
+    // F1, F2, F3, F9, F10: valid forms execute without conflict AND remain Confidence::Exact
+    let valid_sql = "
+        CREATE TABLE public.t (a int, b text);
+        CREATE AGGREGATE public.agg1(int) (sfunc = int4pl, stype = int);
+        ALTER FUNCTION public.agg1(int) RENAME TO agg9;
+        ALTER ROUTINE public.agg9(int) OWNER TO app_role;
+        ALTER FUNCTION public.agg9(int) DEPENDS ON EXTENSION pg_trgm;
+        ALTER FUNCTION public.agg9(int) NO DEPENDS ON EXTENSION pg_trgm;
+        CREATE FUNCTION public.srf1() RETURNS SETOF int LANGUAGE sql
+            ROWS 10 COST 20 PARALLEL SAFE STRICT LEAKPROOF
+            SET statement_timeout = '5s' RESET statement_timeout
+            AS 'SELECT a FROM public.t';
+        ALTER FUNCTION public.srf1() SUPPORT pg_catalog.generate_series_int4_support;
+        ALTER FUNCTION public.srf1() SUPPORT generate_series_int4_support;
+        ANALYZE pg_class;
+        ANALYZE pg_catalog.pg_class;
+        ANALYZE (VERBOSE, SKIP_LOCKED true, BUFFER_USAGE_LIMIT '256kB') public.t (a);
+        CREATE FUNCTION public.h(x int) RETURNS int LANGUAGE sql IMMUTABLE RETURN x;
+        CREATE STATISTICS public.s1 ON public.h(a), b FROM public.t;
+        ALTER STATISTICS public.s1 OWNER TO app_role;
+        ALTER STATISTICS public.s1 SET STATISTICS 20000;
+    ";
+    let violations = engine.analyze(valid_sql, &mut state).unwrap();
+    assert!(
+        !violations.iter().any(|v| v.rule_id == "chain-conflict"),
+        "F1/F2/F3/F9/F10 valid statements must not conflict: {violations:?}"
+    );
+    // Note: CREATE AGGREGATE with definition taints because transition state validation is server-side;
+    // verify an isolated state for F1/F2/F3/F9/F10 stays Confidence::Exact!
+    let mut exact_state = AnalysisState::new(cache.clone());
+    let exact_violations = engine
+        .analyze(
+            "CREATE TABLE public.t (a int, b text);
+             CREATE FUNCTION public.srf1() RETURNS SETOF int LANGUAGE sql
+                 ROWS 10 COST 20 PARALLEL SAFE STRICT LEAKPROOF
+                 SET statement_timeout = '5s' RESET statement_timeout
+                 AS 'SELECT a FROM public.t';
+             ALTER FUNCTION public.srf1() RENAME TO srf2;
+             ALTER ROUTINE public.srf2() OWNER TO app_role;
+             ALTER FUNCTION public.srf2() SUPPORT pg_catalog.generate_series_int4_support;
+             ALTER FUNCTION public.srf2() SUPPORT generate_series_int4_support;
+             ALTER FUNCTION public.srf2() PARALLEL RESTRICTED ROWS 50 COST 100 SET work_mem = '8MB' RESET work_mem;
+             ANALYZE pg_class;
+             ANALYZE pg_catalog.pg_class;
+             CREATE FUNCTION public.h(x int) RETURNS int LANGUAGE sql IMMUTABLE RETURN x;
+             CREATE STATISTICS public.s1 ON public.h(a), b FROM public.t;
+             ALTER STATISTICS public.s1 OWNER TO app_role;
+             ALTER STATISTICS public.s1 SET STATISTICS 20000;",
+            &mut exact_state,
+        )
+        .unwrap();
+    assert!(
+        !exact_violations
+            .iter()
+            .any(|v| v.rule_id == "chain-conflict"),
+        "expected no conflict: {exact_violations:?}"
+    );
+    assert_eq!(
+        exact_state.local.confidence,
+        Confidence::Exact,
+        "F1/F2/F3/F9/F10 operations must preserve Confidence::Exact"
+    );
+
+    // F1 (options on aggregate), F5, F6, F7, F9 (r18, r25, r47): invalid forms must conflict
+    for bad_sql in [
+        "ALTER FUNCTION public.agg9(int) IMMUTABLE;",
+        "DROP FUNCTION public.h(int);",
+        "CREATE FUNCTION public.bad_tbl() RETURNS int BEGIN ATOMIC SELECT a FROM public.no_such_tbl; END;",
+        "CREATE FUNCTION public.bad_col() RETURNS int BEGIN ATOMIC SELECT no_such_col FROM public.t; END;",
+        "CREATE FUNCTION public.bad_fn() RETURNS int BEGIN ATOMIC SELECT public.no_such_fn(a) FROM public.t; END;",
+        "CREATE FUNCTION public.bad_ret1() RETURNS int RETURN 'not_an_int';",
+        "CREATE FUNCTION public.bad_ret2() RETURNS int BEGIN ATOMIC SELECT b FROM public.t; END;",
+        "CREATE FUNCTION public.bad_str_col() RETURNS int LANGUAGE sql AS 'SELECT no_such_col FROM public.t';",
+        "CREATE FUNCTION public.bad_str_ret() RETURNS int LANGUAGE sql AS 'SELECT b FROM public.t';",
+        "ANALYZE (BOGUS) public.t;",
+        "ANALYZE (VERBOSE foo) public.t;",
+        "ANALYZE (BUFFER_USAGE_LIMIT 'bad') public.t;",
+        "ANALYZE public.t (a, a);",
+        "ALTER FUNCTION public.srf1() SET statement_timeout = 'abc';",
+        "ALTER FUNCTION public.srf1() SUPPORT no_such_support;",
+        "DROP ROLE app_role;",
+    ] {
+        let mut s = state.clone();
+        let v = engine.analyze(bad_sql, &mut s).unwrap();
+        assert!(
+            v.iter().any(|f| f.rule_id == "chain-conflict"),
+            "expected chain-conflict for `{bad_sql}`, got: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn hydrated_sql_routine_dependencies_and_v12_0_cast_coverage_taint() {
+    use safe_migrate::_internal::analysis::facts::CastContextFact;
+    use safe_migrate::_internal::db::cache::{
+        DbCacheVersioned, RoutineDependencyCache, RoutineDependencyTarget,
+    };
+    use safe_migrate::_internal::model::cast::{CastCatalogue, CastEntry, CastEntryMethod};
+    let engine = setup_engine();
+    let state = AnalysisState::new(synced_cache());
+    let mut f4_cache = cache_with_table("public", "t", None);
+    let tbl_id = object_id("public", "t");
+    if let Some(rel) = f4_cache.relations.get_mut(&tbl_id) {
+        rel.apply_column_action(
+            &safe_migrate::_internal::model::relation::ColumnAction::Add {
+                name: "a".into(),
+                data_type: Some("integer".into()),
+                not_null: false,
+                default: None,
+            },
+        );
+        rel.apply_column_action(
+            &safe_migrate::_internal::model::relation::ColumnAction::Add {
+                name: "b".into(),
+                data_type: Some("text".into()),
+                not_null: false,
+                default: None,
+            },
+        );
+    }
+    let fn_id = object_id("public", "uses_ta()");
+    f4_cache.functions.insert(
+        fn_id.clone(),
+        FunctionState::with_inputs(fn_id.clone(), RoutineKind::Function, Vec::new()),
+    );
+    f4_cache.routine_dependencies.push(RoutineDependencyCache {
+        dependent: fn_id,
+        target: RoutineDependencyTarget::Relation {
+            relation: tbl_id,
+            column: Some("a".to_string()),
+        },
+    });
+    let f4_state = AnalysisState::new(f4_cache);
+    for f4_sql in [
+        "DROP TABLE public.t;",
+        "ALTER TABLE public.t DROP COLUMN a;",
+        "ALTER TABLE public.t ALTER COLUMN a TYPE bigint;",
+    ] {
+        let mut s = f4_state.clone();
+        let v = engine.analyze(f4_sql, &mut s).unwrap();
+        assert!(
+            v.iter().any(|f| f.rule_id == "chain-conflict"),
+            "F4 expected chain-conflict for `{f4_sql}` on hydrated routine dependency, got: {v:?}"
+        );
+    }
+
+    // F8: V12.0 cache without full cast coverage taints CREATE CAST and DROP FUNCTION
+    let mut v12_0_cache = synced_cache();
+    let cast_fn = object_id("public", "cast_fn(integer)");
+    let mut fn_state = FunctionState::with_inputs(
+        cast_fn.clone(),
+        RoutineKind::Function,
+        vec!["integer".into()],
+    );
+    fn_state.return_type = "text".into();
+    v12_0_cache.functions.insert(cast_fn, fn_state);
+    let mut partial_casts = CastCatalogue::fallback();
+    partial_casts.insert_cast(CastEntry {
+        source: "smallint".into(),
+        target: "integer".into(),
+        context: CastContextFact::Implicit,
+        method: CastEntryMethod::WithoutFunction,
+    });
+    partial_casts.clear_full_cast_coverage();
+    v12_0_cache.casts = Some(partial_casts);
+    v12_0_cache.routine_dependencies_complete = false;
+    let hydrated_v12_0 = DbCacheVersioned::current(v12_0_cache).into_cache().unwrap();
+    assert!(
+        !hydrated_v12_0
+            .casts
+            .as_ref()
+            .unwrap()
+            .has_full_cast_coverage()
+    );
+
+    let mut s_cast = AnalysisState::new(hydrated_v12_0.clone());
+    assert_eq!(s_cast.local.confidence, Confidence::Exact);
+    engine
+        .analyze(
+            "CREATE TYPE public.src_t AS (x int); CREATE TYPE public.dst_t AS (x int);",
+            &mut s_cast,
+        )
+        .unwrap();
+    assert_eq!(
+        s_cast.local.confidence,
+        Confidence::Exact,
+        "CREATE TYPE setup must remain Exact before CREATE CAST"
+    );
+    engine
+        .analyze(
+            "CREATE CAST (public.src_t AS public.dst_t) WITH INOUT;",
+            &mut s_cast,
+        )
+        .unwrap();
+    assert!(
+        s_cast.local.casts.has_cast("public.src_t", "public.dst_t"),
+        "F8: CREATE CAST must apply and record the new cast entry"
+    );
+    assert_eq!(
+        s_cast.local.confidence,
+        Confidence::Tainted,
+        "F8: CREATE CAST against a V12.0 cache must taint"
+    );
+    assert!(
+        s_cast.local.evidence.records().iter().any(|e| {
+            e.code == crate::_internal::analysis::evidence::EvidenceCode::CatalogCoverageIncomplete
+        }),
+        "F8: CREATE CAST against a V12.0 cache must record CatalogCoverageIncomplete evidence"
+    );
+
+    let mut s_drop = AnalysisState::new(hydrated_v12_0);
+    assert_eq!(s_drop.local.confidence, Confidence::Exact);
+    engine
+        .analyze("DROP FUNCTION public.cast_fn(integer);", &mut s_drop)
+        .unwrap();
+    assert!(
+        matches!(
+            s_drop
+                .local
+                .functions
+                .get(&object_id("public", "cast_fn(integer)")),
+            Some(crate::_internal::model::function::FunctionOverlay::Dropped)
+        ),
+        "F8: DROP FUNCTION must apply and mark the function overlay Dropped"
+    );
+    assert_eq!(
+        s_drop.local.confidence,
+        Confidence::Tainted,
+        "F8: DROP FUNCTION against a V12.0 cache must taint"
+    );
+
+    // Built-in pg_catalog routine: ALTER FUNCTION OWNER TO is accepted (tainted), while DROP FUNCTION is rejected
+    let mut s_pg_alter = state.clone();
+    let alter_pg = engine
+        .analyze(
+            "ALTER FUNCTION pg_catalog.abs(int) OWNER TO app_role;",
+            &mut s_pg_alter,
+        )
+        .unwrap();
+    assert!(
+        !alter_pg.iter().any(|v| v.rule_id == "chain-conflict"),
+        "ALTER FUNCTION pg_catalog.abs(int) OWNER TO must not conflict: {alter_pg:?}"
+    );
+
+    let mut s_pg_drop = state.clone();
+    let drop_pg = engine
+        .analyze("DROP FUNCTION pg_catalog.abs(int);", &mut s_pg_drop)
+        .unwrap();
+    assert!(
+        drop_pg.iter().any(|v| v.rule_id == "chain-conflict"),
+        "DROP FUNCTION pg_catalog.abs(int) must conflict: {drop_pg:?}"
+    );
+
+    let mut s_pg_missing = state.clone();
+    let missing_pg = engine
+        .analyze(
+            "ALTER FUNCTION pg_catalog.no_such_builtin_fn(int) OWNER TO app_role;",
+            &mut s_pg_missing,
+        )
+        .unwrap();
+    assert!(
+        missing_pg.iter().any(|v| v.rule_id == "chain-conflict"),
+        "ALTER FUNCTION on nonexistent pg_catalog routine must conflict: {missing_pg:?}"
+    );
+
+    // #07: table column takes precedence over same-named SQL function parameter
+    let mut s_shadow = AnalysisState::new(synced_cache());
+    let shadow_ok = engine
+        .analyze(
+            "CREATE TABLE public.t_shadow (x int, y int);
+             CREATE FUNCTION public.f_col_wins_str(x text) RETURNS int LANGUAGE sql AS $$ SELECT x FROM public.t_shadow; $$;
+             CREATE FUNCTION public.f_col_wins(x text) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT x FROM public.t_shadow; END;
+             CREATE FUNCTION public.f_param_fallback(z int) RETURNS int LANGUAGE sql AS $$ SELECT z FROM public.t_shadow; $$;",
+            &mut s_shadow,
+        )
+        .unwrap();
+    assert!(
+        !shadow_ok.iter().any(|v| v.rule_id == "chain-conflict"),
+        "table column precedence and parameter fallback must both succeed: {shadow_ok:?}"
+    );
+    let drop_x = engine
+        .analyze("ALTER TABLE public.t_shadow DROP COLUMN x;", &mut s_shadow)
+        .unwrap();
+    assert!(
+        drop_x.iter().any(|v| v.rule_id == "chain-conflict"),
+        "dropping shadowed table column x referenced by f_col_wins must conflict: {drop_x:?}"
+    );
+
+    // #73: version-gated pg_catalog relations (pg_aios is PG 18+)
+    let mut pg17_cache = synced_cache();
+    pg17_cache.pg_version_num = Some(170_000);
+    let mut s_pg17 = AnalysisState::new(pg17_cache);
+    let pg17_aios = engine
+        .analyze("ANALYZE pg_catalog.pg_aios;", &mut s_pg17)
+        .unwrap();
+    assert!(
+        pg17_aios.iter().any(|v| v.rule_id == "chain-conflict"),
+        "ANALYZE pg_catalog.pg_aios must conflict on PG 17: {pg17_aios:?}"
+    );
+}
+
+#[test]
+fn aggregate_support_function_ignores_defaults_and_resolves_polymorphic_finalfunc() {
+    let engine = setup_engine();
+    let mut state = setup_state();
+    engine
+        .analyze(
+            "CREATE FUNCTION public.sf_with_default(integer, integer, integer DEFAULT 0) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT $1 + $2 + $3 $$;
+             CREATE FUNCTION public.sf_int(integer, integer) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT $1 + $2 $$;
+             CREATE FUNCTION public.msf_int(integer, integer) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT $1 + $2 $$;
+             CREATE FUNCTION public.minvf_int(integer, integer) RETURNS integer
+                 LANGUAGE sql AS $$ SELECT $1 - $2 $$;
+             CREATE FUNCTION public.msf_big(bigint, integer) RETURNS bigint
+                 LANGUAGE sql AS $$ SELECT $1 + $2 $$;
+             CREATE FUNCTION public.minvf_big(bigint, integer) RETURNS bigint
+                 LANGUAGE sql AS $$ SELECT $1 - $2 $$;
+             CREATE FUNCTION public.poly_fin(anyelement) RETURNS anyelement
+                 LANGUAGE sql AS $$ SELECT $1 $$;",
+            &mut state,
+        )
+        .unwrap();
+
+    // Default arguments are not expanded for aggregate support functions
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_default_sf(integer) (sfunc = sf_with_default, stype = integer);",
+        )
+        .contains("does not exist"),
+        "SFUNC with extra DEFAULT parameter must not match aggregate signature"
+    );
+
+    // Polymorphic FINALFUNC + MFINALFUNC with matching STYPE/MSTYPE -> succeeds
+    assert_eq!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_poly_ok(integer) (
+                 sfunc = sf_int,
+                 stype = integer,
+                 finalfunc = poly_fin,
+                 msfunc = msf_int,
+                 minvfunc = minvf_int,
+                 mstype = integer,
+                 mfinalfunc = poly_fin
+             );",
+        ),
+        "",
+        "polymorphic FINALFUNC/MFINALFUNC with matching STYPE/MSTYPE must succeed"
+    );
+
+    // Polymorphic MFINALFUNC with mismatched MSTYPE (bigint vs integer) -> conflicts
+    assert!(
+        conflict_reason(
+            &engine,
+            &mut state,
+            "CREATE AGGREGATE public.agg_poly_bad_mfinal(integer) (
+                 sfunc = sf_int,
+                 stype = integer,
+                 finalfunc = poly_fin,
+                 msfunc = msf_big,
+                 minvfunc = minvf_big,
+                 mstype = bigint,
+                 mfinalfunc = poly_fin
+             );",
+        )
+        .contains("moving-aggregate return type"),
+        "polymorphic MFINALFUNC returning bigint when FINALFUNC returns integer must conflict"
+    );
+}

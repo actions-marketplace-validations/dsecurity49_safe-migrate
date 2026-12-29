@@ -28,10 +28,9 @@ pub(crate) mod _internal {
     pub(crate) mod model;
     pub(crate) mod report;
     pub(crate) mod rules;
+    #[cfg(feature = "sync")]
     pub(crate) mod sync;
 
-    #[cfg(test)]
-    pub(crate) mod sync_tests;
     #[cfg(test)]
     pub(crate) mod test_support;
 }

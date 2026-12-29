@@ -1,3 +1,5 @@
+//! Resolution for logical replication publications and subscriptions (`CREATE/ALTER/DROP PUBLICATION` and `SUBSCRIPTION`).
+
 use super::Resolver;
 use crate::_internal::analysis::facts::{
     AlterPublicationActionFact, AlterPublicationFact, AlterSubscriptionFact, CreatePublicationFact,
@@ -8,10 +10,13 @@ use crate::_internal::analysis::mutations::{
     AlterPublicationMutation, AlterSubscriptionMutation, CreatePublicationMutation,
     CreateSubscriptionMutation, DropPublicationMutation, DropSubscriptionMutation, Mutation,
 };
+use crate::_internal::analysis::namespace::SearchPathEntry;
 use crate::_internal::analysis::state::AnalysisState;
 use crate::_internal::ast::identifiers::{Ident, QualifiedName};
 
 impl Resolver {
+    /// Resolves publication object names against the search path; the
+    /// `CURRENT_SCHEMA` shorthand expands to the first search-path schema.
     fn resolve_publication_object(
         object: &PublicationObjectFact,
         state: &AnalysisState,
@@ -41,12 +46,49 @@ impl Resolver {
                     .local
                     .search_path
                     .first()
-                    .cloned()
+                    .and_then(SearchPathEntry::name)
+                    .map(str::to_string)
                     .unwrap_or_else(|| "public".to_string()),
                 row_filter: None,
             },
             other => other.clone(),
         }
+    }
+
+    fn resolve_publication_objects(
+        objects: &[PublicationObjectFact],
+        state: &AnalysisState,
+    ) -> Vec<PublicationObjectFact> {
+        let mut out = Vec::with_capacity(objects.len());
+        let mut saw_schema_tables = false;
+        for object in objects {
+            // Recover squawk's misparse of `FOR TABLES IN SCHEMA s1, s2`: the parser wraps
+            // subsequent bare schema names as unqualified `Table` objects. Only coerce when
+            // the AST item was genuinely unqualified and has no table-specific modifiers.
+            if saw_schema_tables
+                && let PublicationObjectFact::Table {
+                    name,
+                    include_partitions: false,
+                    columns: None,
+                    row_filter: None,
+                    ..
+                } = object
+                && name.schema.is_none()
+                && state.schema_is_present(&name.name.text)
+            {
+                out.push(PublicationObjectFact::SchemaTables {
+                    schema: name.name.text.clone(),
+                    row_filter: None,
+                });
+                continue;
+            }
+            let resolved = Self::resolve_publication_object(object, state);
+            if matches!(resolved, PublicationObjectFact::SchemaTables { .. }) {
+                saw_schema_tables = true;
+            }
+            out.push(resolved);
+        }
+        out
     }
 
     fn resolve_publication_scope(
@@ -57,12 +99,9 @@ impl Resolver {
             PublicationScope::AllTables { except } => PublicationScope::AllTables {
                 except: except.clone(),
             },
-            PublicationScope::Explicit(objects) => PublicationScope::Explicit(
-                objects
-                    .iter()
-                    .map(|object| Self::resolve_publication_object(object, state))
-                    .collect(),
-            ),
+            PublicationScope::Explicit(objects) => {
+                PublicationScope::Explicit(Self::resolve_publication_objects(objects, state))
+            }
         }
     }
 
@@ -72,20 +111,14 @@ impl Resolver {
     ) -> AlterPublicationActionFact {
         match action {
             AlterPublicationActionFact::AddObjects(objects) => {
-                AlterPublicationActionFact::AddObjects(
-                    objects
-                        .iter()
-                        .map(|object| Self::resolve_publication_object(object, state))
-                        .collect(),
-                )
+                AlterPublicationActionFact::AddObjects(Self::resolve_publication_objects(
+                    objects, state,
+                ))
             }
             AlterPublicationActionFact::DropObjects(objects) => {
-                AlterPublicationActionFact::DropObjects(
-                    objects
-                        .iter()
-                        .map(|object| Self::resolve_publication_object(object, state))
-                        .collect(),
-                )
+                AlterPublicationActionFact::DropObjects(Self::resolve_publication_objects(
+                    objects, state,
+                ))
             }
             AlterPublicationActionFact::SetObjects(scope) => {
                 AlterPublicationActionFact::SetObjects(Self::resolve_publication_scope(

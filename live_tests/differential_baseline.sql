@@ -11,6 +11,7 @@ DROP SCHEMA IF EXISTS sm_role_quote CASCADE;
 DROP SCHEMA IF EXISTS app_user CASCADE;
 DROP SCHEMA IF EXISTS staging CASCADE;
 DROP SCHEMA IF EXISTS pub CASCADE;
+DROP MATERIALIZED VIEW IF EXISTS public.mymatview CASCADE;
 DROP FUNCTION IF EXISTS public.g() CASCADE;
 DROP FUNCTION IF EXISTS public.f() CASCADE;
 DROP TABLE IF EXISTS public.new_table CASCADE;
@@ -26,7 +27,11 @@ DROP TABLE IF EXISTS public.list_parent CASCADE;
 DROP TABLE IF EXISTS public.range_parent CASCADE;
 DROP TABLE IF EXISTS public.hash_parent CASCADE;
 DROP TABLE IF EXISTS public.test_table CASCADE;
+DROP PUBLICATION IF EXISTS mypub_filter;
 DROP PUBLICATION IF EXISTS mypub;
+DROP TABLE IF EXISTS public.cascade_child CASCADE;
+DROP TABLE IF EXISTS public.no_pk_table CASCADE;
+DROP TABLE IF EXISTS public.filtered_orders CASCADE;
 
 CREATE SCHEMA IF NOT EXISTS public;
 DO $baseline_role$
@@ -100,6 +105,8 @@ CREATE SCHEMA sm_role_quote AUTHORIZATION "owner's_role";
 GRANT CREATE ON SCHEMA sm_core TO sm_set_target;
 
 CREATE TYPE sm_identity.user_state AS ENUM ('invited', 'active', 'suspended', 'deleted');
+CREATE TYPE sm_core.energy_span AS RANGE (subtype = float8);
+CREATE TYPE sm_catalog.label_set AS RANGE (subtype = text, multirange_type_name = label_set_multirange);
 CREATE TYPE sm_core.environment_kind AS ENUM ('development', 'staging', 'production');
 CREATE TYPE sm_core.my_enum AS ENUM ('a', 'b', 'c', 'old', 'existing_val');
 CREATE TYPE sm_core.status_type AS ENUM ('active', 'disabled');
@@ -271,6 +278,12 @@ SELECT id, name
 FROM sm_core.matview_source;
 CREATE UNIQUE INDEX mymatview_id_idx ON sm_core.mymatview (id);
 
+-- rule_11 lints `mymatview` unqualified, which resolves to public first on the
+-- frozen-cache search path. Declaring it here keeps the cached fixture suite and
+-- the live differential reading the same baseline.
+CREATE MATERIALIZED VIEW public.mymatview AS
+SELECT 1 AS id;
+
 CREATE TABLE public.test_table (
     id integer PRIMARY KEY,
     tenant_id bigint REFERENCES sm_identity.tenants(id),
@@ -285,6 +298,9 @@ CREATE TABLE public.test_table (
 );
 CREATE PUBLICATION mypub FOR TABLE public.test_table;
 CREATE INDEX test_table_note_idx ON public.test_table (note);
+INSERT INTO public.test_table (id, name, note, category)
+SELECT g, 'name_' || g::text, 'note_' || g::text, 'cat_' || (g % 5)::text
+FROM generate_series(1001, 16000) AS g;
 
 CREATE TABLE public.child_table (
     id integer PRIMARY KEY,
@@ -292,6 +308,34 @@ CREATE TABLE public.child_table (
     CONSTRAINT child_table_test_table_fk
         FOREIGN KEY (test_table_id) REFERENCES public.test_table(id)
 );
+
+CREATE TABLE public.no_pk_table (
+    payload text NOT NULL
+);
+
+CREATE TABLE public.cascade_child (
+    id integer PRIMARY KEY,
+    test_table_id integer NOT NULL,
+    CONSTRAINT cascade_child_test_table_fk
+        FOREIGN KEY (test_table_id) REFERENCES public.test_table(id) ON DELETE CASCADE
+);
+INSERT INTO public.cascade_child (id, test_table_id)
+SELECT g, g FROM generate_series(1001, 16000) AS g;
+
+CREATE TABLE public.filtered_orders (
+    id integer PRIMARY KEY,
+    note text,
+    status text,
+    extra text
+);
+
+DO $pub_filter$
+BEGIN
+    IF current_setting('server_version_num')::int >= 150000 THEN
+        EXECUTE 'CREATE PUBLICATION mypub_filter FOR TABLE public.filtered_orders (id, note, status) WHERE (id > 0)';
+    END IF;
+END
+$pub_filter$;
 
 CREATE TABLE public.list_parent (id integer) PARTITION BY LIST (id);
 CREATE TABLE public.list_child (id integer) PARTITION BY LIST (id);
@@ -449,6 +493,17 @@ CREATE FUNCTION public.f() RETURNS integer
 LANGUAGE sql VOLATILE
 AS 'SELECT 1';
 
+CREATE TABLE sm_core.atomic_dep_table (
+    a integer,
+    b text
+);
+
+CREATE FUNCTION sm_core.uses_atomic_dep_table() RETURNS integer
+LANGUAGE sql
+BEGIN ATOMIC
+    SELECT a FROM sm_core.atomic_dep_table;
+END;
+
 CREATE TRIGGER audit_public_test_table
 AFTER INSERT OR UPDATE OR DELETE ON public.test_table
 FOR EACH ROW EXECUTE FUNCTION sm_audit.capture_row_change();
@@ -500,3 +555,4 @@ CREATE INDEX audit_events_tenant_created_idx ON sm_audit.audit_events (tenant_id
 
 -- Deliberately non-public: unqualified fixtures must follow live PostgreSQL resolution.
 SET search_path TO sm_core, public;
+ANALYZE public.child_table;

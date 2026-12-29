@@ -1,3 +1,8 @@
+//! Transaction and savepoint lifecycle transitions (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`).
+//!
+//! Manages the transaction frame stack, `AND CHAIN` continuation, transaction-local `SET LOCAL`
+//! resets, and `ON COMMIT DELETE ROWS` / `ON COMMIT DROP` temporary table actions.
+
 use super::{AnalysisState, MutationResult};
 use crate::_internal::analysis::evidence::{EvidenceCode, EvidenceScope};
 use crate::_internal::analysis::mutations::{
@@ -7,21 +12,30 @@ use crate::_internal::analysis::transaction::TransactionFrame;
 use crate::_internal::model::relation::{OnCommitAction, Persistence, RelationOverlay};
 
 impl AnalysisState {
+    /// Clears file-scoped `SET TRANSACTION READ ONLY` when no explicit transaction is open.
+    pub(crate) fn reset_implicit_tx_read_only(&mut self) {
+        if !self.in_transaction() {
+            self.local.tx_read_only = false;
+        }
+    }
+
     pub(super) fn apply_begin_transaction(&mut self) -> MutationResult {
         if self.local.transactions.is_empty() {
             self.local.transactions.push(TransactionFrame::root());
             MutationResult::Applied
         } else {
-            MutationResult::Skipped
+            MutationResult::NoOp
         }
     }
 
     pub(super) fn apply_commit_transaction(&mut self, chain: bool) -> MutationResult {
+        self.local.script_locked_tables.clear();
+        self.local.script_dml_targets.clear();
         if chain && self.local.transactions.is_empty() {
             self.taint(EvidenceCode::TransactionStateUnknown, EvidenceScope::Chain);
-            return MutationResult::Conflict {
-                reason: "COMMIT AND CHAIN can only be used in transaction blocks".to_string(),
-            };
+            return MutationResult::conflict(
+                "COMMIT AND CHAIN can only be used in transaction blocks".to_string(),
+            );
         }
 
         if self.local.transaction_aborted {
@@ -32,7 +46,16 @@ impl AnalysisState {
             while self.local.transactions.pop().is_some() {}
             self.restore_persistent_role_context();
             self.apply_on_commit_actions();
+            // Committed relations become visible to other sessions and are no
+            // longer scoped to an uncommitted transaction.
+            for overlay in self.local.relations.values_mut() {
+                if let RelationOverlay::Present(relation) = overlay {
+                    relation.created_at_tx_depth = 0;
+                }
+            }
         }
+        self.local.tx_added_enum_values.clear();
+        self.local.tx_read_only = false;
         self.local.transaction_aborted = false;
         if chain {
             self.local.transactions.push(TransactionFrame::root());
@@ -91,15 +114,19 @@ impl AnalysisState {
     }
 
     pub(super) fn apply_rollback_transaction(&mut self, chain: bool) -> MutationResult {
+        self.local.script_locked_tables.clear();
+        self.local.script_dml_targets.clear();
         if chain && self.local.transactions.is_empty() {
             self.taint(EvidenceCode::TransactionStateUnknown, EvidenceScope::Chain);
-            return MutationResult::Conflict {
-                reason: "ROLLBACK AND CHAIN can only be used in transaction blocks".to_string(),
-            };
+            return MutationResult::conflict(
+                "ROLLBACK AND CHAIN can only be used in transaction blocks".to_string(),
+            );
         }
         while let Some(frame) = self.local.transactions.pop() {
             self.rollback_frame(frame);
         }
+        self.local.tx_added_enum_values.clear();
+        self.local.tx_read_only = false;
         self.local.transaction_aborted = false;
         if chain {
             self.local.transactions.push(TransactionFrame::root());
@@ -121,9 +148,10 @@ impl AnalysisState {
             if !self.local.transactions.is_empty() {
                 self.local.transaction_aborted = true;
             }
-            return MutationResult::Conflict {
-                reason: format!("savepoint '{}' does not exist", rollback.name),
-            };
+            return MutationResult::conflict(format!(
+                "savepoint '{}' does not exist",
+                rollback.name
+            ));
         };
         let rolled_back = self.local.transactions.split_off(position + 1);
         for frame in rolled_back.into_iter().rev() {
@@ -138,9 +166,9 @@ impl AnalysisState {
     pub(super) fn apply_savepoint(&mut self, savepoint: &SavepointMutation) -> MutationResult {
         if self.local.transactions.is_empty() {
             self.taint(EvidenceCode::TransactionStateUnknown, EvidenceScope::Chain);
-            return MutationResult::Conflict {
-                reason: "SAVEPOINT can only be used in transaction blocks".to_string(),
-            };
+            return MutationResult::conflict(
+                "SAVEPOINT can only be used in transaction blocks".to_string(),
+            );
         }
         self.local
             .transactions
@@ -162,23 +190,26 @@ impl AnalysisState {
             if !self.local.transactions.is_empty() {
                 self.local.transaction_aborted = true;
             }
-            return MutationResult::Conflict {
-                reason: format!("savepoint '{}' does not exist", release.name),
-            };
+            return MutationResult::conflict(format!(
+                "savepoint '{}' does not exist",
+                release.name
+            ));
         };
         if position == 0 {
             self.taint(EvidenceCode::TransactionStateUnknown, EvidenceScope::Chain);
-            return MutationResult::Conflict {
-                reason: format!("savepoint '{}' is not inside a transaction", release.name),
-            };
+            return MutationResult::conflict(format!(
+                "savepoint '{}' is not inside a transaction",
+                release.name
+            ));
         }
 
         let released = self.local.transactions.split_off(position);
         let Some(outer) = self.local.transactions.last_mut() else {
             self.taint(EvidenceCode::TransactionStateUnknown, EvidenceScope::Chain);
-            return MutationResult::Conflict {
-                reason: format!("savepoint '{}' is not inside a transaction", release.name),
-            };
+            return MutationResult::conflict(format!(
+                "savepoint '{}' is not inside a transaction",
+                release.name
+            ));
         };
         for frame in released {
             outer.undo_log.extend(frame.undo_log);

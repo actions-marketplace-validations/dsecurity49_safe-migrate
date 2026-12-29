@@ -1,9 +1,44 @@
+//! Rule `schema-drift`: reports references to tables, views, indexes, sequences, types, schemas,
+//! or routines that are provably absent from the synchronized baseline catalog.
+
 use crate::_internal::analysis::mutations::Mutation;
-use crate::_internal::ast::identifiers::ObjectId;
-use crate::_internal::report::violations::{ObjectKind, OperationKind, Violation, ViolationTier};
-use crate::_internal::rules::{BASELINE_RELATION_CAPABILITIES, Rule, RuleCapability, RuleContext};
+use crate::_internal::report::violations::{ObjectKind, Violation, ViolationTier};
+use crate::_internal::rules::{
+    BASELINE_RELATION_CAPABILITIES, Rule, RuleCapability, RuleContext, TransitionRecord,
+};
 
 pub(crate) struct DriftDetectionRule;
+
+impl DriftDetectionRule {
+    fn resolve_pre_state_routine_id(
+        state: &crate::_internal::analysis::state::AnalysisState,
+        pre_state: &crate::_internal::analysis::state::PreState,
+        signature: &crate::_internal::analysis::facts::FunctionSigFact,
+    ) -> crate::_internal::ast::identifiers::ObjectId {
+        let signature_name = format!(
+            "{}({})",
+            signature.name.name.resolve(),
+            signature.params.join(",")
+        );
+        if let Some(schema) = &signature.name.schema {
+            return crate::_internal::ast::identifiers::ObjectId::new(
+                schema.resolve(),
+                signature_name,
+            );
+        }
+        for entry in state.routine_search_path() {
+            let Some(schema) = entry.searched_schema() else {
+                continue;
+            };
+            let candidate =
+                crate::_internal::ast::identifiers::ObjectId::new(schema, signature_name.clone());
+            if pre_state.functions.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        state.routine_signature_id(signature)
+    }
+}
 
 impl Rule for DriftDetectionRule {
     fn id(&self) -> &'static str {
@@ -20,6 +55,68 @@ impl Rule for DriftDetectionRule {
         BASELINE_RELATION_CAPABILITIES
     }
 
+    fn evaluates_when_unresolved(&self, _transition: &TransitionRecord<'_>) -> bool {
+        // This rule's finding *is* the missing evidence, so it must speak when
+        // the post-state is unknown.
+        true
+    }
+
+    fn is_relevant_to(&self, mutation: &Mutation) -> bool {
+        match mutation {
+            Mutation::Opaque(
+                crate::_internal::analysis::mutations::OpaqueMutation::UnresolvedReference {
+                    ..
+                },
+            )
+            | Mutation::Rename(_)
+            | Mutation::AlterType(_)
+            | Mutation::AlterDomain(_)
+            | Mutation::AlterExtension(_)
+            | Mutation::AlterFunction(_)
+            | Mutation::AlterRoutine(_)
+            | Mutation::AlterProcedure(_) => true,
+            Mutation::DropTable(d) => !d.if_exists,
+            Mutation::AlterTable(a) => !a.if_exists,
+            Mutation::DropView(d) => !d.if_exists,
+            Mutation::DropMaterializedView(d) => !d.if_exists,
+            Mutation::DropSequence(d) => !d.if_exists,
+            Mutation::DropFunction(d) => !d.if_exists,
+            Mutation::DropIndex(d) => !d.if_exists,
+            Mutation::DropDomain(d) => !d.if_exists,
+            Mutation::DropType(d) => !d.if_exists,
+            Mutation::AlterSequence(a) => !a.if_exists,
+            Mutation::DropExtension(d) => !d.if_exists,
+            Mutation::DropProcedure(d) => !d.if_exists,
+            Mutation::AlterStatistics(a) => !a.if_exists,
+            Mutation::DropStatistics(d) => !d.if_exists,
+            Mutation::DropRoutine(d) => !d.if_exists,
+            Mutation::CreateTable(c) => c.partition_of.is_some(),
+            _ => false,
+        }
+    }
+
+    fn not_evaluated_cause(
+        &self,
+        context: &RuleContext<'_>,
+    ) -> Option<crate::_internal::analysis::evidence::EvidenceCode> {
+        if context.state().baseline_is_available() || !self.is_relevant_to(context.mutation()) {
+            return None;
+        }
+        if context.result().unresolved_cause().is_some()
+            || matches!(
+                context.mutation(),
+                Mutation::Opaque(
+                    crate::_internal::analysis::mutations::OpaqueMutation::UnresolvedReference { .. }
+                )
+            )
+        {
+            return Some(crate::_internal::analysis::evidence::EvidenceCode::BaselineUnavailable);
+        }
+        None
+    }
+
+    /// Checks resolved mutations against authoritative baseline presence to report missing schemas,
+    /// tables, views, indexes, sequences, types, or routines before execution.
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
         // A missing cache is not proof that production lacks an object. Keep
         // the stateful analyzer useful offline without turning every ALTER or
@@ -42,7 +139,7 @@ impl Rule for DriftDetectionRule {
             ) => {
                 violations.push(Violation { source_range: None,
                     rule_id: self.id(),
-                        operation_kind: OperationKind::UnresolvedReference,
+
                     object_kind: object_kind.clone(),
                     object_name: object_name.clone(),
                     tier: self.default_tier(),
@@ -54,7 +151,7 @@ impl Rule for DriftDetectionRule {
                     recipe: self.recipe(),
                     dedup_key: None,
                     sql: None,
-                    fk_dependency_related: false,
+
                 });
             }
             Mutation::DropTable(d) => {
@@ -63,7 +160,7 @@ impl Rule for DriftDetectionRule {
                         if !pre_state.relations.contains_key(id) {
                             violations.push(Violation { source_range: None,
                                 rule_id: self.id(),
-                                operation_kind: OperationKind::DropTable,
+
                                 object_kind: ObjectKind::Table,
                                 object_name: id.to_string(),
                                 tier: self.default_tier(),
@@ -74,17 +171,17 @@ impl Rule for DriftDetectionRule {
                                 recipe: self.recipe(),
                                 dedup_key: None,
                                 sql: None,
-                                fk_dependency_related: false,
+
                             });
                         }
                     }
                 }
             }
             Mutation::AlterTable(a) => {
-                if !pre_state.relations.contains_key(&a.id) {
+                if !a.if_exists && !pre_state.relations.contains_key(&a.id) {
                     violations.push(Violation { source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::Other("alter_table".to_string()),
+
                         object_kind: ObjectKind::Table,
                         object_name: a.id.to_string(),
                         tier: self.default_tier(),
@@ -95,7 +192,7 @@ impl Rule for DriftDetectionRule {
                         recipe: self.recipe(),
                         dedup_key: None,
                                     sql: None,
-                                    fk_dependency_related: false,
+
                     });
                 }
             }
@@ -104,7 +201,7 @@ impl Rule for DriftDetectionRule {
                     if !d.if_exists && !pre_state.relations.contains_key(id) {
                         violations.push(Violation { source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropView,
+
                             object_kind: ObjectKind::View,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -115,7 +212,7 @@ impl Rule for DriftDetectionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                                             sql: None,
-                                            fk_dependency_related: false,
+
                         });
                     }
                 }
@@ -125,7 +222,7 @@ impl Rule for DriftDetectionRule {
                     if !d.if_exists && !pre_state.relations.contains_key(id) {
                         violations.push(Violation { source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropMaterializedView,
+
                             object_kind: ObjectKind::MaterializedView,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -136,7 +233,7 @@ impl Rule for DriftDetectionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                                             sql: None,
-                                            fk_dependency_related: false,
+
                         });
                     }
                 }
@@ -146,7 +243,7 @@ impl Rule for DriftDetectionRule {
                     if !d.if_exists && !pre_state.sequences.contains_key(id) {
                         violations.push(Violation { source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropSequence,
+
                             object_kind: ObjectKind::Sequence,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -157,20 +254,21 @@ impl Rule for DriftDetectionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                                             sql: None,
-                                            fk_dependency_related: false,
+
                         });
                     }
                 }
             }
             Mutation::DropFunction(d) => {
                 for sig in &d.signatures {
-                    let sig_str = format!("{}({})", sig.name.name.resolve(), sig.params.join(","));
-                    let schema = state.resolve_function_schema(&sig.name, &sig_str);
-                    let id = ObjectId::new(schema, sig_str);
+                    if sig.params.first().map(String::as_str) == Some("\0ambiguous") {
+                        continue;
+                    }
+                    let id = Self::resolve_pre_state_routine_id(state, pre_state, sig);
                     if !d.if_exists && !pre_state.functions.contains_key(&id) {
                         violations.push(Violation { source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropFunction,
+
                             object_kind: ObjectKind::Function,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -181,7 +279,7 @@ impl Rule for DriftDetectionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                                             sql: None,
-                                            fk_dependency_related: false,
+
                         });
                     }
                 }
@@ -191,7 +289,7 @@ impl Rule for DriftDetectionRule {
                     if !d.if_exists && !pre_state.indexes.iter().any(|idx| idx.dependent == *id) {
                         violations.push(Violation { source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::DropIndex,
+
                         object_kind: ObjectKind::Index,
                         object_name: id.to_string(),
                         tier: self.default_tier(),
@@ -202,7 +300,7 @@ impl Rule for DriftDetectionRule {
                         recipe: self.recipe(),
                         dedup_key: None,
                                     sql: None,
-                                    fk_dependency_related: false,
+
                         });
                     }
                 }
@@ -212,7 +310,7 @@ impl Rule for DriftDetectionRule {
                     if !d.if_exists && !pre_state.types.contains_key(id) {
                         violations.push(Violation { source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropDomain,
+
                             object_kind: ObjectKind::Domain,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -223,7 +321,7 @@ impl Rule for DriftDetectionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                                             sql: None,
-                                            fk_dependency_related: false,
+
                         });
                     }
                 }
@@ -233,7 +331,7 @@ impl Rule for DriftDetectionRule {
                     if !d.if_exists && !pre_state.types.contains_key(id) {
                         violations.push(Violation { source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropType,
+
                             object_kind: ObjectKind::Type,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -244,7 +342,7 @@ impl Rule for DriftDetectionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                             sql: None,
-                            fk_dependency_related: false,
+
                         });
                     }
                 }
@@ -260,7 +358,7 @@ impl Rule for DriftDetectionRule {
                 {
                     violations.push(Violation { source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::Rename,
+
                         object_kind: ObjectKind::Table, // Or general
                         object_name: r.old_id.to_string(),
                         tier: self.default_tier(),
@@ -271,14 +369,14 @@ impl Rule for DriftDetectionRule {
                         recipe: self.recipe(),
                         dedup_key: None,
                         sql: None,
-                        fk_dependency_related: false,
+
                     });
                 }
             }
             Mutation::AlterType(a) if !pre_state.types.contains_key(&a.id) => {
                 violations.push(Violation { source_range: None,
                     rule_id: self.id(),
-                    operation_kind: OperationKind::AlterType,
+
                     object_kind: ObjectKind::Type,
                     object_name: a.id.to_string(),
                     tier: self.default_tier(),
@@ -289,13 +387,90 @@ impl Rule for DriftDetectionRule {
                     recipe: self.recipe(),
                     dedup_key: None,
                             sql: None,
-                            fk_dependency_related: false,
+
                 });
             }
-            Mutation::AlterFunction(f) if !pre_state.functions.contains_key(&f.id) => {
+            Mutation::AlterDomain(a) if !pre_state.types.contains_key(&a.id) => {
                 violations.push(Violation { source_range: None,
                     rule_id: self.id(),
-                    operation_kind: OperationKind::AlterFunction,
+
+                    object_kind: ObjectKind::Domain,
+                    object_name: a.id.to_string(),
+                    tier: self.default_tier(),
+                    reason: format!(
+                        "Migration ALTERs domain \"{}\" which does not exist in the production baseline",
+                        a.id
+                    ),
+                    recipe: self.recipe(),
+                    dedup_key: None,
+                            sql: None,
+
+                });
+            }
+            Mutation::AlterSequence(a)
+                if !a.if_exists && !pre_state.sequences.contains_key(&a.id) =>
+            {
+                violations.push(Violation { source_range: None,
+                    rule_id: self.id(),
+
+                    object_kind: ObjectKind::Sequence,
+                    object_name: a.id.to_string(),
+                    tier: self.default_tier(),
+                    reason: format!(
+                        "Migration ALTERs sequence \"{}\" which does not exist in the production baseline",
+                        a.id
+                    ),
+                    recipe: self.recipe(),
+                    dedup_key: None,
+                            sql: None,
+
+                });
+            }
+            Mutation::AlterExtension(a) if !pre_state.extensions.contains_key(&a.name) => {
+                violations.push(Violation { source_range: None,
+                    rule_id: self.id(),
+
+                    object_kind: ObjectKind::Extension,
+                    object_name: a.name.clone(),
+                    tier: self.default_tier(),
+                    reason: format!(
+                        "Migration ALTERs extension \"{}\" which does not exist in the production baseline",
+                        a.name
+                    ),
+                    recipe: self.recipe(),
+                    dedup_key: None,
+                            sql: None,
+
+                });
+            }
+            Mutation::DropExtension(d) => {
+                for name in &d.names {
+                    if !d.if_exists && !pre_state.extensions.contains_key(name) {
+                        violations.push(Violation { source_range: None,
+                            rule_id: self.id(),
+
+                            object_kind: ObjectKind::Extension,
+                            object_name: name.clone(),
+                            tier: self.default_tier(),
+                            reason: format!(
+                                "Migration DROPs extension \"{}\" which does not exist in the production baseline",
+                                name
+                            ),
+                            recipe: self.recipe(),
+                            dedup_key: None,
+                            sql: None,
+
+                        });
+                    }
+                }
+            }
+            Mutation::AlterFunction(f)
+                if !f.id.name.ends_with("(\0ambiguous)")
+                    && !pre_state.functions.contains_key(&f.id) =>
+            {
+                violations.push(Violation { source_range: None,
+                    rule_id: self.id(),
+
                     object_kind: ObjectKind::Function,
                     object_name: f.id.to_string(),
                     tier: self.default_tier(),
@@ -306,18 +481,15 @@ impl Rule for DriftDetectionRule {
                     recipe: self.recipe(),
                     dedup_key: None,
                             sql: None,
-                            fk_dependency_related: false,
+
                 });
             }
             Mutation::DropProcedure(d) => {
                 for signature in &d.signatures {
-                    let signature_name = format!(
-                        "{}({})",
-                        signature.name.name.resolve(),
-                        signature.params.join(",")
-                    );
-                    let schema = state.resolve_function_schema(&signature.name, &signature_name);
-                    let id = ObjectId::new(schema, signature_name);
+                    if signature.params.first().map(String::as_str) == Some("\0ambiguous") {
+                        continue;
+                    }
+                    let id = Self::resolve_pre_state_routine_id(state, pre_state, signature);
                     let procedure_exists = pre_state.functions.get(&id).is_some_and(|routine| {
                         routine.routine_kind
                             == crate::_internal::model::function::RoutineKind::Procedure
@@ -326,7 +498,7 @@ impl Rule for DriftDetectionRule {
                         violations.push(Violation {
                             source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropProcedure,
+
                             object_kind: ObjectKind::Procedure,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -337,12 +509,103 @@ impl Rule for DriftDetectionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                             sql: None,
-                            fk_dependency_related: false,
+
                         });
                     }
                 }
             }
-            Mutation::AlterProcedure(procedure) => {
+            Mutation::AlterRoutine(r)
+                if !r.id.name.ends_with("(\0ambiguous)")
+                    && !pre_state.functions.contains_key(&r.id) =>
+            {
+                violations.push(Violation {
+                    source_range: None,
+                    rule_id: self.id(),
+                    object_kind: ObjectKind::Function,
+                    object_name: r.id.to_string(),
+                    tier: self.default_tier(),
+                    reason: format!(
+                        "Migration ALTERs routine \"{}\" which does not exist in the production baseline",
+                        r.id
+                    ),
+                    recipe: self.recipe(),
+                    dedup_key: None,
+                    sql: None,
+                });
+            }
+            Mutation::AlterStatistics(a)
+                if !a.if_exists
+                    && !pre_state
+                        .relations
+                        .values()
+                        .any(|rel| rel.extended_statistics.contains_key(&a.id)) =>
+            {
+                violations.push(Violation {
+                    source_range: None,
+                    rule_id: self.id(),
+                    object_kind: ObjectKind::Table,
+                    object_name: a.id.to_string(),
+                    tier: self.default_tier(),
+                    reason: format!(
+                        "Migration ALTERs statistics object \"{}\" which does not exist in the production baseline",
+                        a.id
+                    ),
+                    recipe: self.recipe(),
+                    dedup_key: None,
+                    sql: None,
+                });
+            }
+            Mutation::DropStatistics(d) if !d.if_exists => {
+                for id in &d.ids {
+                    if !pre_state
+                        .relations
+                        .values()
+                        .any(|rel| rel.extended_statistics.contains_key(id))
+                    {
+                        violations.push(Violation {
+                            source_range: None,
+                            rule_id: self.id(),
+                            object_kind: ObjectKind::Table,
+                            object_name: id.to_string(),
+                            tier: self.default_tier(),
+                            reason: format!(
+                                "Migration DROPs statistics object \"{}\" which does not exist in the production baseline",
+                                id
+                            ),
+                            recipe: self.recipe(),
+                            dedup_key: None,
+                            sql: None,
+                        });
+                    }
+                }
+            }
+            Mutation::DropRoutine(d) => {
+                for sig in &d.signatures {
+                    if sig.params.first().map(String::as_str) == Some("\0ambiguous") {
+                        continue;
+                    }
+                    let id = Self::resolve_pre_state_routine_id(state, pre_state, sig);
+                    if !d.if_exists && !pre_state.functions.contains_key(&id) {
+                        violations.push(Violation {
+                            source_range: None,
+                            rule_id: self.id(),
+                            object_kind: ObjectKind::Function,
+                            object_name: id.to_string(),
+                            tier: self.default_tier(),
+                            reason: format!(
+                                "Migration DROPs routine \"{}\" which does not exist in the production baseline",
+                                id
+                            ),
+                            recipe: self.recipe(),
+                            dedup_key: None,
+                            sql: None,
+                        });
+                    }
+                }
+            }
+            Mutation::AlterProcedure(procedure)
+                if !procedure.id.name.ends_with("(\0ambiguous)") =>
+            {
                 let procedure_exists =
                     pre_state
                         .functions
@@ -355,7 +618,7 @@ impl Rule for DriftDetectionRule {
                     violations.push(Violation {
                         source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::AlterProcedure,
+
                         object_kind: ObjectKind::Procedure,
                         object_name: procedure.id.to_string(),
                         tier: self.default_tier(),
@@ -366,7 +629,7 @@ impl Rule for DriftDetectionRule {
                         recipe: self.recipe(),
                         dedup_key: None,
                         sql: None,
-                        fk_dependency_related: false,
+
                     });
                 }
             }
@@ -377,7 +640,7 @@ impl Rule for DriftDetectionRule {
                 {
                     violations.push(Violation { source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::CreateTable,
+
                         object_kind: ObjectKind::Table,
                         object_name: c.id.to_string(),
                         tier: self.default_tier(),
@@ -388,7 +651,7 @@ impl Rule for DriftDetectionRule {
                         recipe: self.recipe(),
                         dedup_key: None,
                         sql: None,
-                        fk_dependency_related: false,
+
                     });
                 }
             }

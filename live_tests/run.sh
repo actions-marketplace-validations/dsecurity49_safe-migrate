@@ -13,10 +13,35 @@ fi
 
 CACHE_FILE="${SCRIPT_DIR}/.safe-migrate.cache"
 
+# Print the comma-separated rule_ids in a report, or fail. This must never
+# degrade to an empty list on unreadable input: the caller treats "no rules" as
+# a pass for a safe_* fixture, so a swallowed parse error marks a
+# dangerous-migration check green.
+extract_rules() {
+    python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+if not isinstance(data.get('violations'), list):
+    raise SystemExit('report has no violations list')
+for violation in data['violations']:
+    rule_id = violation.get('rule_id')
+    if not isinstance(rule_id, str) or not rule_id:
+        raise SystemExit('violation without a string rule_id')
+print(','.join(v['rule_id'] for v in data['violations']))
+"
+}
+
+# Validate a report against the published schema before anything reads it.
+validate_report() {
+    python3 "${SCRIPT_DIR}/report_schema.py" "$1"
+}
+
 VERBOSE=0
 OFFLINE=0
 TARGET_DIR=""
 TARGET_FILE=""
+REPORT_FILE="$(mktemp "${TMPDIR:-/tmp}/safe-migrate-report.XXXXXX.json")"
+trap 'rm -f "$REPORT_FILE"' EXIT
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -89,6 +114,29 @@ fi
 
 [ "${#dirs[@]}" -gt 0 ] || { echo "No rule directories found" >&2; exit 1; }
 
+# Fast path: when running the full cached corpus without single-dir/file filters,
+# run the in-process Rust fixture runner (loads V14 cache once) plus a CLI JSON schema check.
+if [ "$OFFLINE" -eq 0 ] && [ -z "$TARGET_DIR" ] && [ -z "$TARGET_FILE" ] && command -v cargo >/dev/null 2>&1; then
+    echo "Starting fast in-process fixture runner..."
+    (cd "${SCRIPT_DIR}/.." && cargo test --locked --lib offline_fixture_runner -- --nocapture) || exit 1
+    for smoke_sql in         "${SCRIPT_DIR}/rule_07_size-aware-add-column/001_volatile_random.sql"         "${SCRIPT_DIR}/rule_08_type-change-rewrite/safe_001_widen_varchar.sql"; do
+        raw_output=$("$BIN" lint --cache "$CACHE_FILE" --json -f "$smoke_sql" 2>&1)
+        json=$(echo "$raw_output" | sed -n '/^{/,$ p')
+        [ -n "$json" ] || { echo "[!] CLI JSON smoke check produced no JSON for $smoke_sql" >&2; exit 1; }
+        printf '%s' "$json" > "$REPORT_FILE"
+        validate_report "$REPORT_FILE" || { echo "[!] CLI JSON smoke check failed schema validation for $smoke_sql" >&2; exit 1; }
+    done
+    raw_chain=$("$BIN" lint-chain --cache "$CACHE_FILE" --json         --file "${SCRIPT_DIR}/rule_26_chain-conflict/001_chain.sql"         --file "${SCRIPT_DIR}/rule_26_chain-conflict/002_chain.sql" 2>&1)
+    chain_json=$(echo "$raw_chain" | sed -n '/^{/,$ p')
+    [ -n "$chain_json" ] || { echo "[!] CLI lint-chain JSON smoke check produced no JSON" >&2; exit 1; }
+    printf '%s' "$chain_json" > "$REPORT_FILE"
+    validate_report "$REPORT_FILE" || { echo "[!] CLI lint-chain JSON smoke check failed schema validation" >&2; exit 1; }
+    echo "=================================================="
+    echo -e " \033[32mALL OFFLINE CACHED FIXTURES PASSED (in-process + CLI JSON contract)\033[0m"
+    echo "=================================================="
+    exit 0
+fi
+
 echo "Starting test runner..."
 [ "$OFFLINE" -eq 1 ] && echo "Mode: OFFLINE (--no-cache)"
 [ "$OFFLINE" -eq 0 ] && echo "Mode: CACHED (${CACHE_FILE})"
@@ -127,25 +175,26 @@ for dir in "${dirs[@]}"; do
             dir_fail=$((dir_fail + 1))
             failures="$failures  [CRASH] $rule_dir\n"
         else
-            violation_rules=$(echo "$json" | python3 -c "
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    rules = [v.get('rule_id','') for v in data.get('violations',[])]
-    print(','.join(rules))
-except:
-    print('')
-" 2>/dev/null || echo "")
-
-            has_expected=$(echo "$violation_rules" | tr ',' '\n' | grep -x -c "$rule_id" || true)
-
-            if [ "$has_expected" -gt 0 ]; then
-                [ "$VERBOSE" -eq 1 ] && echo "  [PASS] $rule_dir"
-                dir_pass=$((dir_pass + 1))
-            else
-                [ "$VERBOSE" -eq 1 ] && echo "  [FAIL] $rule_dir (no '$rule_id', got: $violation_rules)"
+            printf '%s' "$json" > "$REPORT_FILE"
+            if ! schema_error=$(validate_report "$REPORT_FILE" 2>&1); then
+                [ "$VERBOSE" -eq 1 ] && echo "  [SCHEMA] $rule_dir: $schema_error"
                 dir_fail=$((dir_fail + 1))
-                failures="$failures  [FAIL]  $rule_dir (missed expected $rule_id)\n"
+                failures="$failures  [SCHEMA]  $rule_dir ($schema_error)\n"
+            elif ! violation_rules=$(extract_rules < "$REPORT_FILE"); then
+                [ "$VERBOSE" -eq 1 ] && echo "  [UNREADABLE] $rule_dir"
+                dir_fail=$((dir_fail + 1))
+                failures="$failures  [UNREADABLE]  $rule_dir\n"
+            else
+                has_expected=$(echo "$violation_rules" | tr ',' '\n' | grep -x -c "$rule_id" || true)
+
+                if [ "$has_expected" -gt 0 ]; then
+                    [ "$VERBOSE" -eq 1 ] && echo "  [PASS] $rule_dir"
+                    dir_pass=$((dir_pass + 1))
+                else
+                    [ "$VERBOSE" -eq 1 ] && echo "  [FAIL] $rule_dir (no '$rule_id', got: $violation_rules)"
+                    dir_fail=$((dir_fail + 1))
+                    failures="$failures  [FAIL]  $rule_dir (missed expected $rule_id)\n"
+                fi
             fi
         fi
     else
@@ -171,15 +220,25 @@ except:
                 continue
             fi
 
-            violation_rules=$(echo "$json" | python3 -c "
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    rules = [v.get('rule_id','') for v in data.get('violations',[])]
-    print(','.join(rules))
-except:
-    print('')
-" 2>/dev/null || echo "")
+            printf '%s' "$json" > "$REPORT_FILE"
+            if ! schema_error=$(validate_report "$REPORT_FILE" 2>&1); then
+                # An unreadable report must not be read as "no findings", which
+                # would turn a safe_* fixture green.
+                [ "$VERBOSE" -eq 1 ] && echo "  [SCHEMA] $rule_dir/$fname: $schema_error"
+                dir_fail=$((dir_fail + 1))
+                failures="$failures  [SCHEMA]  $rule_dir/$fname ($schema_error)\n"
+                continue
+            fi
+
+            if ! violation_rules=$(extract_rules < "$REPORT_FILE"); then
+                # A safe_* fixture expects zero findings. An unreadable report
+                # used to yield an empty rule list and score as a pass, so a
+                # crash or a report schema change turned this check green.
+                [ "$VERBOSE" -eq 1 ] && echo "  [UNREADABLE] $rule_dir/$fname"
+                dir_fail=$((dir_fail + 1))
+                failures="$failures  [UNREADABLE]  $rule_dir/$fname\n"
+                continue
+            fi
 
             has_expected=$(echo "$violation_rules" | tr ',' '\n' | grep -x -c "$rule_id" || true)
 

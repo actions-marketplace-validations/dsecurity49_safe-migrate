@@ -1,3 +1,8 @@
+//! PostgreSQL identifier types ([`Ident`], [`QualifiedName`], and resolved [`ObjectId`]).
+//!
+//! Enforces PostgreSQL case-folding (unquoted identifiers fold to ASCII lowercase; quoted
+//! identifiers preserve exact case) and `NAMEDATALEN - 1` (63-byte) UTF-8-safe truncation.
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -89,6 +94,27 @@ impl PartialEq for ObjectId {
 
 impl Eq for ObjectId {}
 
+impl PartialOrd for ObjectId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ObjectId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_identity(other)
+    }
+}
+
+impl ObjectId {
+    /// Total order over identity, for use inside ordered collections.
+    pub(crate) fn cmp_identity(&self, other: &Self) -> std::cmp::Ordering {
+        self.schema
+            .cmp(&other.schema)
+            .then_with(|| self.name.cmp(&other.name))
+    }
+}
+
 impl std::hash::Hash for ObjectId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.schema.hash(state);
@@ -104,14 +130,49 @@ impl ObjectId {
             inferred_schema: false,
         }
     }
+
+    /// A column of this relation, as `schema.relation.column`.
+    ///
+    /// The inferred-schema annotation belongs to the relation and stays at the
+    /// end, so it never lands inside the qualified name.
+    ///
+    /// TODO: `Violation::object_name` is still a `String`, so callers assemble
+    /// identities by interpolation. Replace it with a structured object
+    /// reference (relation plus optional column) and let the renderers format
+    /// it, which removes this whole class of mis-rendered identifier.
+    pub(crate) fn column_name(&self, column: &str) -> String {
+        if self.schema.is_empty() {
+            if self.inferred_schema {
+                format!("{}.{} (inferred)", self.name, column)
+            } else {
+                format!("{}.{}", self.name, column)
+            }
+        } else if self.inferred_schema {
+            format!("{}.{}.{} (inferred)", self.schema, self.name, column)
+        } else {
+            format!("{}.{}.{}", self.schema, self.name, column)
+        }
+    }
 }
 
 impl std::fmt::Display for ObjectId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.inferred_schema {
-            write!(f, "{}.{} (inferred)", self.schema, self.name)
+        // If this is an internal composite trigger key (formatted as "<table_name>\0<trigger_name>"),
+        // format as "<schema>.<table_name>.<trigger_name>" for safe, clean display without raw NUL bytes.
+        let name_display = match self.name.split_once('\0') {
+            Some((table, trigger)) => format!("{table}.{trigger}"),
+            None => self.name.clone(),
+        };
+        if self.schema.is_empty() {
+            if self.inferred_schema {
+                write!(f, "{} (inferred)", name_display)
+            } else {
+                write!(f, "{}", name_display)
+            }
+        } else if self.inferred_schema {
+            write!(f, "{}.{} (inferred)", self.schema, name_display)
         } else {
-            write!(f, "{}.{}", self.schema, self.name)
+            write!(f, "{}.{}", self.schema, name_display)
         }
     }
 }

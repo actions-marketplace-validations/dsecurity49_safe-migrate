@@ -1,221 +1,96 @@
 # Contributing to safe-migrate
 
-## Start with an issue
+Before opening an issue or PR, check [existing issues](https://github.com/dsecurity49/safe-migrate/issues). For bug reports, include minimal SQL, expected vs. actual output, safe-migrate version, PostgreSQL version (14–18), and whether a schema cache was used.
 
-Before submitting a new issue, [search existing issues](https://github.com/dsecurity49/safe-migrate/issues),
-including closed ones, for similar reports or proposals. If one already covers
-your topic, add any new information there rather than opening a duplicate.
+## Architecture
 
-Otherwise, [open an issue](https://github.com/dsecurity49/safe-migrate/issues/new/choose).
-For substantial changes, discuss the approach before starting implementation.
-For bug reports, include:
-
-- minimal SQL;
-- expected and actual output;
-- safe-migrate version;
-- PostgreSQL version or assumed version;
-- whether a cache was used;
-- relevant configuration, with credentials and other secrets removed.
-
-## How analysis works
-
-Thanks for contributing. safe-migrate is a Rust PostgreSQL migration analyzer
-with typed AST extraction, stateful schema simulation, and safety rules.
-
-The analysis pipeline is:
+safe-migrate is a five-stage pipeline:
 
 ```text
-SQL -> Squawk parser -> typed facts -> simulated database state -> rules -> report
+SQL -> Squawk 2.72.0 AST (src/_internal/ast/visitor/)
+    -> StatementFacts (src/_internal/analysis/facts.rs)
+    -> Resolved Mutations (src/_internal/analysis/resolver/)
+    -> Transactional State & DependencyGraph (src/_internal/analysis/state/, src/_internal/model/)
+    -> Safety Rules & Reporters (src/_internal/rules/, src/_internal/report/)
 ```
 
-Most changes touch one or two stages. Start with a focused test at that stage,
-then add an integration test when behavior crosses into the next stage.
+| Path | Responsibility |
+| --- | --- |
+| `src/_internal/ast/visitor/` | Extracts typed facts from Squawk AST nodes, grouped by SQL domain. |
+| `src/_internal/analysis/expr_visitor.rs` | Converts SQL expressions into `ExprIr` for column refs, volatility, and rename rewrites. |
+| `src/_internal/analysis/facts.rs` | Raw AST-derived `StatementFact` variants before `search_path` resolution. |
+| `src/_internal/analysis/mutations.rs` | Schema-resolved `Mutation` variants consumed by state and rules. |
+| `src/_internal/analysis/resolver/` | Resolves `QualifiedName`s through `search_path` (`pg_temp`, `pg_catalog`, user schemas) into `ObjectId`s. |
+| `src/_internal/analysis/state/` | Applies mutations to `AnalysisState` with statement/savepoint/transaction undo (`apply.rs`, `pre_state.rs`, `snapshots.rs`, `rollback.rs`, and domain `apply_*` modules). |
+| `src/_internal/analysis/graph.rs` | Dependency graph (`ForeignKey`, `ViewDependency`, `IndexOnRelation`, `PartitionOf`, etc.) with delta rollback. |
+| `src/_internal/model/` | In-memory catalog models for relations, constraints, indexes, types, routines, roles, extensions, and replication. |
+| `src/_internal/db/cache/` | Versioned `DbCacheVersioned` schema cache, encryption envelope, and validator (`validate.rs`). |
+| `src/_internal/sync/` | Read-only PostgreSQL 14–18 catalog loaders and atomic cache writer. |
+| `src/_internal/rules/` | Pure safety rules, lock predictor (`locks.rs`), and registry (`registry.rs`). |
+| `src/_internal/engine/` | Statement orchestration, reversibility pairing, and pre-state footprint checks. |
+| `src/api.rs`, `src/api/` | Public Rust library API (`Config`, `Baseline`, `AnalysisOutcome`). |
 
-## Start here
+New source and test files should start with a `//!` doc comment describing the domain behavior they own.
 
-- [README and user guide](README.md)
-- [GitHub Action guide](docs/GITHUB_ACTIONS.md)
-- [CLI and report contract](docs/CONTRACT.md)
-- [Live fixtures and sourced cases](live_tests/README.md)
+## Common change checklists
 
-## Project structure
+### Adding a rule
+1. **`src/_internal/rules/`**: implement `Rule` in the matching domain module. Rules are pure readers of `RuleContext` and must handle `Applied`, `NoOp`, `NotExecuted`, and `Unresolved`.
+2. **`src/_internal/rules/registry.rs`**: register the rule and its metadata descriptor.
+3. **`tests/rule_evaluation/`**: add positive, negative, `IF EXISTS`/`IF NOT EXISTS` no-op, and `-- safe-migrate: ignore(<id>)` tests.
+4. **`live_tests/`**: add a fixture directory (`safe_*.sql` + `[0-9]*.sql`) so the offline fixture suite covers it.
 
-```text
-src/_internal/analysis/   facts, resolution, mutations, dependency graph, state, transactions
-src/_internal/ast/        extraction from the pinned Squawk typed AST
-src/_internal/db/         versioned database cache
-src/_internal/engine/     configuration, orchestration, and rule dispatch
-src/_internal/model/      modeled PostgreSQL objects
-src/_internal/report/     human, JSON, and interactive reporting
-src/_internal/rules/      safety rule implementations
-src/api.rs, src/api/      supported Rust integration API
-tests/          integration, state-machine, rule, CLI, and regression tests
-live_tests/     end-to-end SQL fixtures and frozen database cache
-docs/           Action guide and CLI/report contract
-```
+### Adding a statement
+1. **`src/_internal/ast/visitor/`** & **`src/_internal/analysis/facts.rs`**: extract AST facts (update `tests/grammar_action_lists.rs` if classification changes).
+2. **`src/_internal/analysis/mutations.rs`** & **`src/_internal/analysis/resolver/`**: resolve names into canonical `ObjectId` mutations.
+3. **`src/_internal/analysis/state/`**: snapshot mutated state (`snapshots.rs`, `rollback.rs`), capture any rule-read pre-state (`pre_state.rs`, `src/_internal/engine/pre_state_footprint.rs`), and implement the transition in the matching `apply_*` module.
+4. **`src/_internal/model/`**, **`src/_internal/db/cache/`**, **`src/_internal/sync/`**: only if new catalog state is required.
+5. **`src/_internal/rules/locks.rs`** & **`tests/state_mutation/`**: model lock modes and test apply, no-op, conflict, rename, drop, cascade, and rollback.
 
-`rg --files src tests live_tests` lists the current files.
+## Running tests
 
-## Development commands
-
-Use locked dependencies:
+Requires **Rust 1.99+** (edition `2024`). Always pass `--locked`:
 
 ```bash
-cargo build --locked
-cargo test --locked
 cargo fmt -- --check
 cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
 
-Focused examples:
+### Offline suites (no database needed)
+- `cargo test --locked`: runs all 1,800+ unit, state, rule, CLI, API, grammar, and property tests (`#[ignore]` live tests are skipped automatically). Filter internal suites with `cargo test --locked --lib <filter>`, or run `--test api_facade` / `--test grammar_action_lists`.
+- `(cd live_tests && ./run.sh)`: runs end-to-end SQL fixtures against the frozen schema cache (`live_tests/.safe-migrate.cache`).
+- `sh scripts/test-action-contract`, `sh scripts/test-install-dry-run`, `scripts/fuzz`: Action contract, installer dry-run, and generated migration fuzz corpus.
+
+### Live PostgreSQL 14–18 suites (`#[ignore]`)
+Point `DATABASE_URL` at a disposable local `safe_migrate` database (never a shared or production DB):
 
 ```bash
-cargo test rule_evaluation
-cargo test architectural_gap
-cargo test expression_parsing
-```
-
-Implementation tests are registered under the library target (`--lib`), not
-individual `--test` targets. The independent public API suite uses
-`cargo test --locked --test api_facade`.
-
-End-to-end fixtures:
-
-```bash
-cd live_tests
-./run.sh
-./run.sh -d rule_25_schema-drift
-```
-
-The fixture runner invokes the compiled binary. Most rule directories lint each
-file independently; chain-conflict fixtures use `lint-chain`.
-
-Repository checks:
-
-```bash
-sh scripts/test-install-dry-run
-sh scripts/test-action-contract
-scripts/fuzz
-```
-
-The installer test covers pinned offline installation and checksum failures.
-The Action test covers installation, cache handling, gates, summaries, and
-annotations. The fuzz script generates SQL inputs and rejects crashes,
-timeouts, operational errors, invalid JSON, and inconsistent exit statuses.
-
-Live checks require a disposable local PostgreSQL database:
-
-```bash
-export DATABASE_URL='postgres://USER:PASSWORD@localhost:5432/safe_migrate'
-scripts/live-differential
-scripts/live-auto-sync
-scripts/live-cache-encryption
+export DATABASE_URL='postgres://postgres@127.0.0.1:5432/safe_migrate'
+scripts/live-differential -v
 scripts/live-catalog-sync
 scripts/live-catalog-differential
+scripts/live-auto-sync
+scripts/live-cache-encryption
+scripts/live-connected-subscription
 ```
 
-The differential harness requires a local database named `safe_migrate` and
-mutates and resets its test schemas and fixture objects. Never point it at a
-shared or production database. CI runs the enabled differential manifest
-against PostgreSQL 14 through 18; excluded fixtures and their reasons live in
-`live_tests/differential_manifest.json`.
+Run individual live physical oracles (lock modes, CDC SQLSTATEs, EXPLAIN DML) with `cargo test --locked --lib internal_tests::live_lock_modes -- --ignored` (or `live_cdc_oracle` / `live_dml_oracle`).
 
-## Adding or changing a rule
+### Regenerating `live_tests/.safe-migrate.cache`
+Requires local PostgreSQL 18 so every version-gated catalog column is populated:
 
-1. Implement one safety concept under `src/_internal/rules/`.
-2. Register the rule in the primary rule registry.
-3. Add configuration only when the rule needs a user-controlled policy.
-4. Add focused regression tests.
-5. Add or update end-to-end fixtures.
-6. Update the rule-registry metadata.
-7. Add a `CHANGELOG.md` entry for user-visible behavior.
+```bash
+psql "$DATABASE_URL" -f live_tests/differential_baseline.sql
+psql "$DATABASE_URL" -c "ANALYZE;"
+cargo run --locked -- sync --out live_tests/.safe-migrate.cache
+```
 
-Rules must:
+## Engineering standards
 
-- define behavior for `MutationResult::Skipped`;
-- distinguish conflicts from applied mutations;
-- infer operation and object kinds from the mutation;
-- avoid mutating analysis state;
-- explain the mechanism and a safer next step;
-- document PostgreSQL-version assumptions;
-- avoid using row count for lock behavior unless table size actually changes
-  the rule's conclusion.
-
-## Extending AST extraction
-
-Use the pinned Squawk source and grammar when changing AST extraction:
-
-1. confirm the exact Squawk versions in `Cargo.toml` and `Cargo.lock`;
-2. inspect the resolved dependency source and grammar;
-3. add an exact fact assertion in `src/_internal/ast/visitor_tests.rs`;
-4. implement extraction in `src/_internal/ast/visitor.rs` or expression
-   conversion in `src/_internal/analysis/expr_visitor.rs`;
-5. test resolver, state, and rule effects when behavior crosses layers;
-6. represent unsupported parser behavior explicitly.
-
-A Squawk version upgrade is an AST migration. Update all four pinned Squawk
-crates together and validate the full extraction surface through compilation and
-tests.
-
-## State-machine changes
-
-When adding modeled state:
-
-1. define the state or overlay in the appropriate model module;
-2. add explicit mutations and resolution;
-3. preserve baseline-versus-local identity;
-4. add transaction undo state for every mutable component;
-5. test apply, skip, conflict, rollback, rename, drop, and recreate behavior;
-6. update dependency edges and generation metadata where applicable.
-
-## CLI and report changes
-
-User-visible output is an interface. Changes to JSON fields, confidence meaning,
-verdicts, exit statuses, output channels, or ordering must:
-
-1. follow [the CLI and report contract](docs/CONTRACT.md);
-2. include integration or golden tests;
-3. preserve machine-only JSON standard output;
-4. update `CHANGELOG.md`;
-5. include a migration note when scripts may break.
-
-## Testing expectations
-
-Add regression coverage with every behavior change:
-
-- AST changes: assert exact extracted facts.
-- Resolver/state changes: assert the resulting state and undo behavior.
-- Rule changes: assert rule ID, tier, object, reason, and relevant recipe.
-- Reporter changes: assert structured output and deterministic ordering.
-- CLI changes: assert standard output, standard error, and exit status.
-- Database metadata changes: use existing cache and live-test helpers.
-
-`safe_*.sql` fixtures must not emit the target rule. Numbered fixtures must emit
-the target rule. Use Rust tests for exact object, tier, reason, and source
-assertions. Fixture counts only check suite coverage.
-
-## Database synchronization
-
-`safe-migrate sync`, and `lint` or `lint-chain` only when configured with
-`auto_sync = true`, read `DATABASE_URL`. Do not commit credentials, connection
-strings, or private database dumps. Use a least-privilege PostgreSQL role and
-treat cache changes as reviewable schema-state changes.
-
-The frozen cache under `live_tests/` belongs to the test corpus. Update it only
-when a fixture requires a changed baseline, and explain the assumption in the
-pull request.
-
-Cache V8 synchronizes every PostgreSQL routine kind, publications, redacted
-subscription metadata, and explicit catalog coverage. Never query or store
-`pg_subscription.subconninfo`.
-Changes to the cache model require serialization and inspection regressions,
-an updated frozen cache, and live catalog coverage across supported PostgreSQL
-versions.
-
-## Code style
-
-- Format with `rustfmt`.
-- Treat Clippy warnings as errors.
-- Use idiomatic Rust naming and four-space indentation.
-- Keep one rule concept per file or focused module.
-- Document non-obvious undo-log and dependency-graph behavior inline.
+- **Verify against PostgreSQL & Squawk**: check real PostgreSQL 14–18 behavior and the pinned Squawk `2.72.0` grammar before coding.
+- **Complete undo**: every mutable field on `AnalysisState` must restore cleanly on statement undo, savepoint rollback, and transaction rollback.
+- **Domain naming**: name modules and tests for the behavior they own, never continuation suffixes (`finish.rs`, `*_more.rs`), grab-bags (`misc`, `aux`, `bug_fixes.rs`), or PR/QA/release names (`qa_*`, `pr38_*`, `*_regressions`). Enforced by `tests/test_isolation.rs`.
+- **Size triggers**: review files ≥1,000 lines (tests ≥1,200) and functions ≥500 lines; split only along real domain boundaries.
+- **Comments**: 1–3 lines only for non-obvious reasoning; no banners or restating code.
+- **Commits**: one atomic commit per fix/feature with a single-line imperative subject (`feat: ...`, `fix: ...`, `docs: ...`) and no commit body. Update `CHANGELOG.md` and `docs/CONTRACT.md` for user-visible changes.

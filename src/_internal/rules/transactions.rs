@@ -1,6 +1,11 @@
+//! Transaction-boundary and table-locking rules (`concurrent-inside-transaction`,
+//! `alter-type-add-value-in-transaction`, `explicit-lock-table`, and `vacuum-full`).
+
 use crate::_internal::analysis::facts::LockModeFact;
-use crate::_internal::analysis::mutations::{AlterTypeActionMutation, Mutation};
-use crate::_internal::report::violations::{ObjectKind, OperationKind, Violation, ViolationTier};
+use crate::_internal::analysis::mutations::{
+    AlterTypeActionMutation, Mutation, ReindexTargetMutation,
+};
+use crate::_internal::report::violations::{ObjectKind, Violation, ViolationTier};
 use crate::_internal::rules::{Rule, RuleCapability, RuleContext, TRANSACTION_CAPABILITIES};
 
 pub(crate) struct ConcurrentInsideTransactionRule;
@@ -13,22 +18,51 @@ impl Rule for ConcurrentInsideTransactionRule {
         ViolationTier::Tier1
     }
     fn recipe(&self) -> &'static str {
-        "PostgreSQL does not allow concurrent index creation/drop or materialized-view refresh inside a transaction block (BEGIN/COMMIT)."
+        "PostgreSQL does not allow concurrent operations (CREATE INDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, REINDEX CONCURRENTLY, DETACH PARTITION CONCURRENTLY) inside a transaction block (BEGIN/COMMIT)."
     }
 
     fn required_capabilities(&self) -> &'static [RuleCapability] {
         TRANSACTION_CAPABILITIES
     }
 
+    fn evaluates_when_unresolved(
+        &self,
+        transition: &crate::_internal::rules::TransitionRecord<'_>,
+    ) -> bool {
+        self.is_relevant_to(transition.mutation())
+    }
+
+    fn is_relevant_to(&self, mutation: &Mutation) -> bool {
+        match mutation {
+            Mutation::CreateIndex(c) => c.concurrently,
+            Mutation::DropIndex(d) => d.concurrently,
+            Mutation::Reindex {
+                concurrently: true, ..
+            } => true,
+            Mutation::AlterTable(alter) => matches!(
+                alter.action,
+                crate::_internal::analysis::mutations::AlterTableActionMutation::DetachPartition {
+                    mode: crate::_internal::analysis::facts::DetachPartitionMode::Concurrently,
+                    ..
+                }
+            ),
+            _ => false,
+        }
+    }
+
+    /// Flags operations that PostgreSQL forbids inside an explicit `BEGIN ... COMMIT` transaction block
+    /// (such as `CREATE/DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`, `VACUUM`, `DETACH PARTITION CONCURRENTLY`,
+    /// `CREATE/DROP DATABASE`, and `ALTER SYSTEM`).
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
         let mut violations = Vec::new();
 
-        if context.state().in_transaction() {
+        if context.state().in_transaction() || context.result().is_concurrent_transaction_conflict()
+        {
             match context.mutation() {
                 Mutation::CreateIndex(c) if c.concurrently => {
                     violations.push(Violation { source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::CreateIndex,
+
                         object_kind: ObjectKind::Index,
                         object_name: c.id.to_string(),
                         tier: self.default_tier(),
@@ -36,7 +70,7 @@ impl Rule for ConcurrentInsideTransactionRule {
                         recipe: "Move CONCURRENTLY index creation outside of explicit transaction blocks.",
                         dedup_key: Some(format!("{}_{}", self.id(), c.id)),
                                     sql: None,
-                                    fk_dependency_related: false,
+
                     });
                 }
                 Mutation::DropIndex(d) if d.concurrently => {
@@ -44,7 +78,7 @@ impl Rule for ConcurrentInsideTransactionRule {
                         violations.push(Violation {
                             source_range: None,
                             rule_id: self.id(),
-                            operation_kind: OperationKind::DropIndex,
+
                             object_kind: ObjectKind::Index,
                             object_name: id.to_string(),
                             tier: self.default_tier(),
@@ -55,27 +89,63 @@ impl Rule for ConcurrentInsideTransactionRule {
                             recipe: self.recipe(),
                             dedup_key: None,
                             sql: None,
-                            fk_dependency_related: false,
+
                         });
                     }
                 }
-                Mutation::RefreshMaterializedView(refresh) if refresh.concurrently => {
+                Mutation::Reindex { target, concurrently: true }
+                    // REINDEX SYSTEM does not support CONCURRENTLY at all, so it
+                    // can never appear here as a valid concurrent form; skip it.
+                    if !matches!(target, Some(ReindexTargetMutation::System(_))) =>
+                {
+                    let target_name = target
+                        .as_ref()
+                        .map(ReindexTargetMutation::object_name)
+                        .unwrap_or_else(|| "unknown".to_string());
                     violations.push(Violation {
                         source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::RefreshMaterializedView,
-                        object_kind: ObjectKind::MaterializedView,
-                        object_name: refresh.id.to_string(),
+
+                        object_kind: match target {
+                            Some(
+                                ReindexTargetMutation::Database(_) | ReindexTargetMutation::System(_),
+                            ) => ObjectKind::Database,
+                            Some(ReindexTargetMutation::Schema(_)) => ObjectKind::Schema,
+                            Some(ReindexTargetMutation::Table(_)) => ObjectKind::Table,
+                            _ => ObjectKind::Index,
+                        },
+                        object_name: target_name.clone(),
                         tier: self.default_tier(),
                         reason: format!(
-                            "REFRESH MATERIALIZED VIEW CONCURRENTLY on {} inside a transaction block",
-                            refresh.id
+                            "REINDEX CONCURRENTLY on {target_name} inside a transaction block"
                         ),
                         recipe: self.recipe(),
-                        dedup_key: Some(format!("{}_{}", self.id(), refresh.id)),
+                        dedup_key: Some(format!("{}_{}", self.id(), target_name)),
                         sql: None,
-                        fk_dependency_related: false,
+
                     });
+                }
+                Mutation::AlterTable(alter) => {
+                    if let crate::_internal::analysis::mutations::AlterTableActionMutation::DetachPartition {
+                        child,
+                        mode: crate::_internal::analysis::facts::DetachPartitionMode::Concurrently,
+                    } = &alter.action
+                    {
+                        violations.push(Violation {
+                            source_range: None,
+                            rule_id: self.id(),
+                            object_kind: ObjectKind::Table,
+                            object_name: alter.id.to_string(),
+                            tier: self.default_tier(),
+                            reason: format!(
+                                "ALTER TABLE {} DETACH PARTITION {} CONCURRENTLY inside a transaction block",
+                                alter.id, child
+                            ),
+                            recipe: "Move DETACH PARTITION CONCURRENTLY outside of explicit transaction blocks.",
+                            dedup_key: Some(format!("{}_{}_{}", self.id(), alter.id, child)),
+                            sql: None,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -102,6 +172,21 @@ impl Rule for AlterTypeAddValueRule {
         TRANSACTION_CAPABILITIES
     }
 
+    fn evaluates_when_unresolved(
+        &self,
+        transition: &crate::_internal::rules::TransitionRecord<'_>,
+    ) -> bool {
+        self.is_relevant_to(transition.mutation())
+    }
+
+    fn is_relevant_to(&self, mutation: &Mutation) -> bool {
+        matches!(
+            mutation,
+            Mutation::AlterType(alter)
+                if matches!(alter.action, AlterTypeActionMutation::AddValue { .. })
+        )
+    }
+
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
         if context.state().in_transaction()
             && let Mutation::AlterType(alter) = context.mutation()
@@ -110,7 +195,7 @@ impl Rule for AlterTypeAddValueRule {
             return vec![Violation {
                 source_range: None,
                 rule_id: self.id(),
-                operation_kind: OperationKind::AlterType,
+
                 object_kind: ObjectKind::Type,
                 object_name: alter.id.to_string(),
                 tier: self.default_tier(),
@@ -121,7 +206,6 @@ impl Rule for AlterTypeAddValueRule {
                 recipe: self.recipe(),
                 dedup_key: None,
                 sql: None,
-                fk_dependency_related: false,
             }];
         }
         vec![]
@@ -145,27 +229,35 @@ impl Rule for LockTableRule {
         "Use the weakest lock mode that preserves correctness, set lock_timeout, and prefer NOWAIT when the migration can retry safely."
     }
 
+    fn evaluates_when_unresolved(
+        &self,
+        transition: &crate::_internal::rules::TransitionRecord<'_>,
+    ) -> bool {
+        self.is_relevant_to(transition.mutation())
+    }
+
+    fn is_relevant_to(&self, mutation: &Mutation) -> bool {
+        matches!(mutation, Mutation::LockTable(_))
+    }
+
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
         let Mutation::LockTable(lock) = context.mutation() else {
             return Vec::new();
         };
         let tier = match lock.mode {
             LockModeFact::AccessExclusive => ViolationTier::Tier1,
-            LockModeFact::Exclusive | LockModeFact::ShareRowExclusive => self.default_tier(),
+            LockModeFact::Exclusive | LockModeFact::ShareRowExclusive | LockModeFact::Share => {
+                self.default_tier()
+            }
             _ => return Vec::new(),
         };
-        let mode = match lock.mode {
-            LockModeFact::ShareRowExclusive => "SHARE ROW EXCLUSIVE",
-            LockModeFact::Exclusive => "EXCLUSIVE",
-            LockModeFact::AccessExclusive => "ACCESS EXCLUSIVE",
-            _ => unreachable!("only strong lock modes reach this rule"),
-        };
+        let mode = lock.mode.sql_name();
         lock.targets
             .iter()
             .map(|target| Violation {
                 source_range: None,
                 rule_id: self.id(),
-                operation_kind: OperationKind::LockTable,
+
                 object_kind: ObjectKind::Table,
                 object_name: target.id.to_string(),
                 tier: tier.clone(),
@@ -178,7 +270,6 @@ impl Rule for LockTableRule {
                 recipe: self.recipe(),
                 dedup_key: None,
                 sql: None,
-                fk_dependency_related: false,
             })
             .collect()
     }
@@ -192,35 +283,128 @@ impl Rule for VacuumFullRule {
         ViolationTier::Tier1
     }
     fn recipe(&self) -> &'static str {
-        "VACUUM FULL rewrites the entire table and requires an ACCESS EXCLUSIVE lock. Run this manually outside of migration pipelines."
+        "VACUUM FULL rewrites the entire table. Run this manually outside of migration pipelines."
     }
 
     fn required_capabilities(&self) -> &'static [RuleCapability] {
         &[]
     }
 
+    fn evaluates_when_unresolved(
+        &self,
+        transition: &crate::_internal::rules::TransitionRecord<'_>,
+    ) -> bool {
+        self.is_relevant_to(transition.mutation())
+    }
+
+    fn is_relevant_to(&self, mutation: &Mutation) -> bool {
+        matches!(
+            mutation,
+            Mutation::Vacuum { is_full: true, .. } | Mutation::Cluster(_)
+        )
+    }
+
+    /// Flags `VACUUM FULL` and `CLUSTER` statements that rewrite tables under `ACCESS EXCLUSIVE` lock.
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
-        if let Mutation::Vacuum {
-            is_full: true,
-            table_id,
-        } = context.mutation()
-        {
+        if context.result().is_conflict() {
+            return vec![];
+        }
+        let rewrite_target: Option<(
+            &Option<crate::_internal::ast::identifiers::ObjectId>,
+            &str,
+            &'static str,
+        )> = match context.mutation() {
+            Mutation::Vacuum {
+                is_full: true,
+                table_id,
+                ..
+            } => Some((
+                table_id,
+                "VACUUM FULL rewrites the entire table",
+                self.recipe(),
+            )),
+            Mutation::Cluster(c) => Some((
+                &c.table,
+                "CLUSTER rewrites the entire table under an ACCESS EXCLUSIVE lock",
+                "CLUSTER rewrites the entire table while holding an ACCESS EXCLUSIVE lock. Run online reorganization tools (such as pg_repack) outside migration pipelines.",
+            )),
+            _ => None,
+        };
+        if let Some((table_id, reason_str, recipe_str)) = rewrite_target {
             let object_name = table_id
                 .as_ref()
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "<all tables>".to_string());
+            let tier = match (
+                table_id.as_ref(),
+                table_id
+                    .as_ref()
+                    .and_then(|id| context.pre_state().relations.get(id)),
+            ) {
+                (Some(id), Some(rel)) => {
+                    let effective_rows = if rel.partition_type.is_some() {
+                        let descendants = context.state().local.graph.partition_descendants(id);
+                        if descendants.is_empty() {
+                            None
+                        } else {
+                            let mut max_rows: Option<u64> = rel.estimated_rows;
+                            let mut all_known = rel.estimated_rows.is_some();
+                            for child in &descendants {
+                                match context
+                                    .pre_state()
+                                    .relations
+                                    .get(child)
+                                    .and_then(|r| r.estimated_rows)
+                                {
+                                    Some(r) => {
+                                        max_rows = Some(max_rows.map_or(r, |m| m.max(r)));
+                                    }
+                                    None => {
+                                        all_known = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_known { max_rows } else { None }
+                        }
+                    } else {
+                        rel.estimated_rows
+                    };
+                    if let Some(rows) = effective_rows {
+                        let tier1 = context.config().rule_tier1_threshold(self.id());
+                        let tier2 = context.config().rule_tier2_threshold(self.id());
+                        if rows >= tier1 {
+                            ViolationTier::Tier1
+                        } else if rows >= tier2 {
+                            ViolationTier::Tier2
+                        } else {
+                            ViolationTier::Tier3
+                        }
+                    } else {
+                        ViolationTier::Tier1
+                    }
+                }
+                _ => ViolationTier::Tier1,
+            };
+            let mut reason = reason_str.to_string();
+            if !context.state().baseline_is_available()
+                && table_id
+                    .as_ref()
+                    .is_some_and(|id| !context.pre_state().relations.contains_key(id))
+            {
+                reason.push_str(crate::_internal::rules::UNKNOWN_ROW_COUNT_SUFFIX);
+            }
             return vec![Violation {
                 source_range: None,
                 rule_id: self.id(),
-                operation_kind: OperationKind::VacuumFull,
+
                 object_kind: ObjectKind::Table,
                 object_name,
-                tier: self.default_tier(),
-                reason: "VACUUM FULL requires an ACCESS EXCLUSIVE lock".to_string(),
-                recipe: self.recipe(),
+                tier,
+                reason,
+                recipe: recipe_str,
                 dedup_key: None,
                 sql: None,
-                fk_dependency_related: false,
             }];
         }
         vec![]

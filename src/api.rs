@@ -5,10 +5,10 @@
 //! crate-private implementation details.
 //!
 //! ```no_run
+//! # #[cfg(feature = "cache-io")]
 //! # fn main() -> Result<(), safe_migrate::api::Error> {
 //! use safe_migrate::api::{self, Baseline, Config};
 //! use std::path::Path;
-//!
 //! let config = Config::load_from_file(Path::new("safe-migrate.toml"))?;
 //! let baseline = Baseline::load_optional(Path::new(".safe-migrate.cache"), &config)?;
 //! let outcome = api::analyze(&config, "001.sql", "CREATE TABLE users (id bigint);", &baseline)?;
@@ -17,6 +17,8 @@
 //! }
 //! # Ok(())
 //! # }
+//! # #[cfg(not(feature = "cache-io"))]
+//! # fn main() {}
 //! ```
 //!
 //! ```compile_fail
@@ -39,7 +41,7 @@
 
 pub(crate) mod config;
 
-pub use config::{Config, RuleConfig};
+pub use config::{Config, FrameworkPreset, RuleConfig};
 
 /// Current schema version emitted by [`AnalysisOutcome::json`].
 pub const REPORT_SCHEMA_VERSION: u32 = InternalReporter::JSON_SCHEMA_VERSION;
@@ -50,21 +52,22 @@ use crate::_internal::analysis::state::{
     AnalysisState as InternalAnalysisState, Confidence as InternalConfidence,
 };
 use crate::_internal::db::cache::{
-    CACHE_FORMAT_VERSION, CACHE_V8_MAGIC, DbCache as InternalDbCache, DbCacheVersioned,
+    CACHE_FORMAT_VERSION, CACHE_MAGIC, DbCache as InternalDbCache, DbCacheVersioned,
+    MAX_CACHE_DECODE_BYTES,
 };
+#[cfg(feature = "cache-io")]
 use crate::_internal::db::cache_file::{
-    MAX_CACHE_DECODE_BYTES, decode_hex_key, is_encrypted_cache_bytes, read_cache_bytes,
-    unprotect_cache_bytes, unprotect_cache_bytes_with_key,
+    decode_hex_key, is_encrypted_cache_bytes, read_cache_bytes, unprotect_cache_bytes,
+    unprotect_cache_bytes_with_key,
 };
 use crate::_internal::engine::engine::SafeMigrateEngine;
 use crate::_internal::model::function::RoutineKind;
 use crate::_internal::model::relation::RelationKind;
 use crate::_internal::report::reporter::{
-    Reporter as InternalReporter, Verdict as InternalVerdict, compute_verdict,
+    Reporter as InternalReporter, Verdict as InternalVerdict,
 };
 use crate::_internal::report::violations::{
-    ObjectKind as InternalObjectKind, OperationKind as InternalOperationKind,
-    ReportFinding as InternalFinding, Violation as InternalViolation,
+    ObjectKind as InternalObjectKind, ReportFinding as InternalFinding,
     ViolationTier as InternalTier,
 };
 use crate::_internal::rules::registry::{
@@ -73,9 +76,14 @@ use crate::_internal::rules::registry::{
 use serde::Serialize;
 use std::fmt;
 use std::io::Read;
+#[cfg(any(feature = "cache-io", feature = "sync"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(any(feature = "cache-io", feature = "sync"))]
+use zeroize::Zeroize;
+#[cfg(feature = "cache-io")]
+use zeroize::Zeroizing;
 
 /// Broad category of a supported API failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,6 +135,7 @@ impl Error {
         }
     }
 
+    #[cfg(any(feature = "cli", feature = "sync", feature = "cache-io"))]
     fn with_anyhow_source(
         kind: ErrorKind,
         message: impl Into<String>,
@@ -210,16 +219,19 @@ impl std::error::Error for Error {
 /// Validated PostgreSQL connection input for embedded synchronization.
 ///
 /// Its debug representation is always redacted. Connections must target
-/// localhost or a Unix socket, matching the CLI security boundary.
+/// localhost, a Unix socket, or a remote host using `rustls` TLS
+/// (`sslmode=require|verify-ca|verify-full`), matching the CLI security boundary.
+#[cfg(feature = "sync")]
 pub struct DatabaseUrl(String);
 
+#[cfg(feature = "sync")]
 impl DatabaseUrl {
     /// Validate and retain a PostgreSQL connection string without connecting.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Configuration`] for empty, malformed, or remote
-    /// connection strings.
+    /// Returns [`ErrorKind::Configuration`] for empty, malformed, or plaintext
+    /// remote connection strings.
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let mut value = value.into();
         if let Err(error) = crate::_internal::sync::validate_database_url(&value) {
@@ -239,12 +251,14 @@ impl DatabaseUrl {
     }
 }
 
+#[cfg(feature = "sync")]
 impl fmt::Debug for DatabaseUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("DatabaseUrl([REDACTED])")
     }
 }
 
+#[cfg(feature = "sync")]
 impl Drop for DatabaseUrl {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -254,12 +268,14 @@ impl Drop for DatabaseUrl {
 /// Validated 256-bit key for encrypted baseline caches.
 ///
 /// Key material is never exposed through formatting or serialization.
-pub struct CacheKey([u8; 32]);
+#[cfg(feature = "cache-io")]
+pub struct CacheKey(zeroize::Zeroizing<[u8; 32]>);
 
+#[cfg(feature = "cache-io")]
 impl CacheKey {
     /// Retain an already decoded 256-bit cache key.
     pub fn from_bytes(value: [u8; 32]) -> Self {
-        Self(value)
+        Self(zeroize::Zeroizing::new(value))
     }
 
     /// Decode a 64-character hexadecimal cache key.
@@ -279,18 +295,21 @@ impl CacheKey {
     }
 }
 
+#[cfg(feature = "cache-io")]
 impl fmt::Debug for CacheKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("CacheKey([REDACTED])")
     }
 }
 
+#[cfg(feature = "cache-io")]
 impl Drop for CacheKey {
     fn drop(&mut self) {
         self.0.zeroize();
     }
 }
 
+#[cfg(feature = "cache-io")]
 impl From<[u8; 32]> for CacheKey {
     fn from(value: [u8; 32]) -> Self {
         Self::from_bytes(value)
@@ -307,6 +326,40 @@ pub enum Confidence {
     Tainted,
 }
 
+/// How well-supported a single finding is by the evidence behind it.
+///
+/// Separate from [`Confidence`], which describes the run as a whole. Reduced
+/// certainty never reduces severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[non_exhaustive]
+pub enum Certainty {
+    /// Proven from observed evidence.
+    Exact,
+    /// Decided under an asserted input rather than an observed one. Reported
+    /// rather than suppressed, because a false negative cannot be
+    /// self-remediated by the reader.
+    Assumed,
+    /// Partially supported: a relevant fact was unavailable or unmodeled.
+    Tainted,
+}
+
+impl std::fmt::Display for Certainty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Certainty::Exact => write!(f, "exact"),
+            Certainty::Assumed => write!(f, "assumed"),
+            Certainty::Tainted => write!(f, "tainted"),
+        }
+    }
+}
+
+impl Certainty {
+    /// Whether the evidence is certain.
+    pub fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact)
+    }
+}
+
 /// Stable severity assigned to a finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[non_exhaustive]
@@ -317,114 +370,6 @@ pub enum Tier {
     Tier2,
     /// Informational or operability guidance.
     Tier3,
-}
-
-/// Stable category of the SQL operation that produced a finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[non_exhaustive]
-pub enum OperationKind {
-    /// Drops a table column.
-    DropColumn,
-    /// Drops a table.
-    DropTable,
-    /// Drops an index.
-    DropIndex,
-    /// Drops a view.
-    DropView,
-    /// Drops a materialized view.
-    DropMaterializedView,
-    /// Drops a function.
-    DropFunction,
-    /// Drops a procedure.
-    DropProcedure,
-    /// Drops a schema.
-    DropSchema,
-    /// Drops a database.
-    DropDatabase,
-    /// Drops a sequence.
-    DropSequence,
-    /// Drops a domain.
-    DropDomain,
-    /// Drops a type.
-    DropType,
-    /// Drops a publication.
-    DropPublication,
-    /// Drops a trigger.
-    DropTrigger,
-    /// Drops a row-level security policy.
-    DropPolicy,
-    /// Adds a table column.
-    AddColumn,
-    /// Changes a column's data type.
-    AlterColumnType,
-    /// Adds a table constraint.
-    AddConstraint,
-    /// Creates an index.
-    CreateIndex,
-    /// Creates a table.
-    CreateTable,
-    /// Creates a view.
-    CreateView,
-    /// Creates a function.
-    CreateFunction,
-    /// Creates a procedure.
-    CreateProcedure,
-    /// Changes a function.
-    AlterFunction,
-    /// Changes a procedure.
-    AlterProcedure,
-    /// Refreshes a materialized view.
-    RefreshMaterializedView,
-    /// Attaches a partition.
-    AttachPartition,
-    /// Detaches a partition.
-    DetachPartition,
-    /// Runs `VACUUM FULL`.
-    VacuumFull,
-    /// Acquires an explicit table lock.
-    LockTable,
-    /// Removes all rows from one or more tables.
-    TruncateTable,
-    /// Grants privileges.
-    Grant,
-    /// Revokes privileges.
-    RevokeGrant,
-    /// Changes a type definition.
-    AlterType,
-    /// Creates a trigger.
-    CreateTrigger,
-    /// Creates a row-level security policy.
-    CreatePolicy,
-    /// Disables a trigger.
-    DisableTrigger,
-    /// Enables a trigger.
-    EnableTrigger,
-    /// Renames a table.
-    RenameTable,
-    /// Renames a table column.
-    RenameColumn,
-    /// Renames an object with no more specific category.
-    Rename,
-    /// SQL whose effects cannot be modeled precisely.
-    OpaqueSql,
-    /// Creates a schema.
-    CreateSchema,
-    /// Sets or drops a column default.
-    SetDefault,
-    /// Creates a sequence.
-    CreateSequence,
-    /// Creates a domain.
-    CreateDomain,
-    /// Changes a schema.
-    AlterSchema,
-    /// Represents a conflict detected before execution.
-    Conflict,
-    /// Represents an irreversible operation.
-    Irreversible,
-    /// Represents a reference that could not be resolved safely.
-    UnresolvedReference,
-    /// A named operation outside the stable categories above.
-    Other(String),
 }
 
 /// Stable category of the database object associated with a finding.
@@ -463,6 +408,8 @@ pub enum ObjectKind {
     Policy,
     /// A PostgreSQL type.
     Type,
+    /// An extension.
+    Extension,
     /// Object whose identity is opaque to the analyzer.
     Opaque,
     /// Unknown object category.
@@ -534,6 +481,8 @@ pub enum EvidenceCode {
     UnknownObjectState,
     /// Transaction state became uncertain.
     TransactionStateUnknown,
+    /// The transaction was aborted before the statement could run.
+    TransactionAborted,
     /// A state transition was deliberately treated as opaque.
     UnmodeledState,
 }
@@ -587,45 +536,37 @@ pub struct SourceLocation {
 }
 
 /// A source-aware, machine-readable migration finding.
+///
+/// Per-occurrence fields only. Rule metadata (title, summary) is not repeated
+/// here; look the `rule_id` up in the report's `rules` catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Finding {
     /// Stable primary rule identifier.
     pub rule_id: String,
-    /// Stable operation category.
-    pub operation_kind: OperationKind,
     /// Stable database-object category.
     pub object_kind: ObjectKind,
     /// Qualified object name when known.
     pub object_name: String,
-    /// Effective finding severity.
+    /// A property of the operation alone; see [`Finding::certainty`].
     pub tier: Tier,
     /// Explanation of the detected risk.
     pub reason: String,
     /// Recommended remediation.
     pub recipe: String,
-    /// Optional key used to deduplicate equivalent findings.
-    pub dedup_key: Option<String>,
     /// SQL statement associated with the finding, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
-    /// Whether a foreign-key dependency contributed to the finding.
-    #[serde(rename = "fk_dependency_related")]
-    pub foreign_key_dependency_related: bool,
-    /// Current human-readable rule title, when the rule is registered.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rule_title: Option<String>,
-    /// Current short rule description, when the rule is registered.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rule_summary: Option<String>,
-    /// Risk category associated with the rule, when registered.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub impact: Option<String>,
     /// Source line and column, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<SourceLocation>,
     /// One-based statement position within the source file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub statement_index: Option<usize>,
+    /// How well-supported this finding is by the evidence behind it. Reduced
+    /// certainty never reduces severity. Reported only when it is not exact.
+    #[serde(skip_serializing_if = "Certainty::is_exact")]
+    pub certainty: Certainty,
 }
 
 /// One named SQL migration in its intended analysis order.
@@ -655,13 +596,51 @@ impl Migration {
     }
 }
 
-/// Immutable analysis result with API-owned snapshots and built-in renderers.
+/// A rule that could not state a finding, either for want of evidence or
+/// because the operation is outside its modeled scope. Nothing is wrong with
+/// the migration; these are the checks that did not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct NotEvaluated {
+    /// Rule that could not be evaluated.
+    pub rule_id: String,
+    /// Tier this rule would have produced had it been evaluable.
+    pub tier: Tier,
+    /// Why the rule could not evaluate this statement.
+    pub cause: String,
+    /// SQL statement the rule could not judge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    /// What would make this rule evaluable, or what to review manually.
+    pub recipe: String,
+    /// Out-of-scope schemas the boundary query observed for this rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_schemas: Vec<String>,
+}
+
+impl From<&crate::_internal::report::violations::NotEvaluated> for NotEvaluated {
+    fn from(value: &crate::_internal::report::violations::NotEvaluated) -> Self {
+        Self {
+            rule_id: value.rule_id.to_owned(),
+            tier: value.tier.clone().into(),
+            cause: value.cause.as_str().to_owned(),
+            sql: value.sql.clone(),
+            recipe: value.recipe.clone(),
+            missing_schemas: value.missing_schemas.clone(),
+        }
+    }
+}
+
+/// Verdict, findings, evidence, and the checks that did not run.
 #[derive(Clone)]
 pub struct AnalysisOutcome {
     findings: Vec<Finding>,
     confidence: Confidence,
     evidence: Vec<Evidence>,
     baseline: BaselineReport,
+    /// Rules that could not state a finding, including operations outside
+    /// their modeled scope.
+    not_evaluated: Vec<crate::_internal::report::violations::NotEvaluated>,
     inner: InternalOutcome<InternalFinding>,
 }
 
@@ -693,6 +672,13 @@ impl AnalysisOutcome {
         &self.evidence
     }
 
+    /// Rules that could not state a finding because the evidence they need was
+    /// unavailable or the operation is outside their modeled scope, each with
+    /// the cause and what would resolve or clarify it.
+    pub fn not_evaluated(&self) -> Vec<NotEvaluated> {
+        self.not_evaluated.iter().map(NotEvaluated::from).collect()
+    }
+
     /// Return the baseline provenance attached to every report format.
     pub fn baseline(&self) -> &BaselineReport {
         &self.baseline
@@ -705,12 +691,20 @@ impl AnalysisOutcome {
 
     /// Return the overall deployment verdict.
     pub fn verdict(&self) -> Verdict {
-        compute_verdict(&self.violations()).into()
+        crate::_internal::report::reporter::compute_verdict_with_iter(
+            self.inner.findings.iter().map(|finding| &finding.violation),
+            &self.not_evaluated,
+        )
+        .into()
     }
 
     /// Return the canonical deployment recommendation for this result.
     pub fn recommendation(&self) -> &'static str {
-        compute_verdict(&self.violations()).recommendation(&self.inner.confidence)
+        crate::_internal::report::reporter::compute_verdict_with_iter(
+            self.inner.findings.iter().map(|finding| &finding.violation),
+            &self.not_evaluated,
+        )
+        .recommendation(&self.inner.confidence)
     }
 
     /// Return finding counts by severity tier.
@@ -733,15 +727,18 @@ impl AnalysisOutcome {
 
     /// Render the stable JSON report consumed by automation.
     pub fn json(&self) -> serde_json::Value {
-        let mut report = InternalReporter::json_outcome_with_locations(&self.inner);
+        let mut report =
+            InternalReporter::json_outcome_with_locations(&self.inner, &self.not_evaluated);
         report["baseline"] = serde_json::to_value(&self.baseline)
             .expect("API-owned baseline report is always serializable");
+        report["not_evaluated"] = serde_json::to_value(self.not_evaluated())
+            .expect("not-evaluated records are always serializable");
         report
     }
 
     /// Render the Markdown report used in pull-request summaries.
     pub fn markdown(&self) -> String {
-        let mut report = InternalReporter::markdown_outcome(&self.inner);
+        let mut report = InternalReporter::markdown_outcome(&self.inner, &self.not_evaluated);
         report.push_str("\n## Baseline\n\n");
         report.push_str(&format!(
             "- **Status:** `{}`\n- **Automatic sync:** `{}`\n",
@@ -770,14 +767,21 @@ impl AnalysisOutcome {
 
     /// Print the human report and return whether it contains a halt result.
     pub fn print_human(&self) -> bool {
-        InternalReporter::print_outcome(&self.inner)
+        InternalReporter::print_outcome(&self.inner, &self.not_evaluated, false)
+    }
+
+    /// As [`print_human`](Self::print_human), without ANSI styling.
+    pub fn print_human_without_color(&self) -> bool {
+        InternalReporter::print_outcome(&self.inner, &self.not_evaluated, true)
     }
 
     /// Run the terminal report viewer.
+    #[cfg(feature = "cli")]
     pub fn run_interactive(&self) -> Result<(), Error> {
         crate::_internal::report::interactive::run_interactive(
-            &self.violations(),
+            &self.inner.findings,
             &self.inner.confidence,
+            &self.not_evaluated,
         )
         .map_err(|error| {
             let message = error.to_string();
@@ -796,6 +800,7 @@ impl AnalysisOutcome {
                 code.into(),
                 scope.into(),
             ));
+        self.findings = self.inner.findings.iter().map(Finding::from).collect();
         self.evidence = self.inner.evidence.iter().map(Evidence::from).collect();
         self.confidence = self.inner.confidence.clone().into();
         self
@@ -806,13 +811,18 @@ impl AnalysisOutcome {
         self.baseline.auto_sync = status;
         self
     }
+}
 
-    fn violations(&self) -> Vec<InternalViolation> {
-        self.inner
-            .findings
-            .iter()
-            .map(|finding| finding.violation.clone())
-            .collect()
+impl AnalysisOutcome {
+    fn from_internal(inner: InternalOutcome<InternalFinding>, baseline: BaselineReport) -> Self {
+        Self {
+            findings: inner.findings.iter().map(Finding::from).collect(),
+            confidence: inner.confidence.clone().into(),
+            evidence: inner.evidence.iter().map(Evidence::from).collect(),
+            baseline,
+            not_evaluated: Vec::new(),
+            inner,
+        }
     }
 }
 
@@ -823,6 +833,7 @@ pub struct Baseline {
     available: bool,
     encrypted: bool,
     format_version: Option<u32>,
+    format_minor_version: Option<u32>,
     path: Option<std::path::PathBuf>,
 }
 
@@ -842,15 +853,65 @@ impl Default for Baseline {
 }
 
 impl Baseline {
-    /// Use default worst-case assumptions when no synchronized baseline exists.
+    /// Use conservative assumptions when no synchronized baseline exists.
     pub fn unavailable() -> Self {
         Self {
             inner: InternalDbCache::new(),
             available: false,
             encrypted: false,
             format_version: None,
+            format_minor_version: None,
             path: None,
         }
+    }
+
+    /// Decode an uncompressed `SMCACHE14` baseline payload from in-memory bytes.
+    ///
+    /// Intended for embedded and WebAssembly callers that supply a pre-synced
+    /// baseline without filesystem access, zstd decompression, or disk encryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Cache`] when the magic header, format version,
+    /// decoded-size limit, trailing-byte check, or semantic validation fails.
+    pub fn from_uncompressed_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let (inner, format_version, format_minor_version) =
+            decode_uncompressed_cache_reader("<memory>", std::io::Cursor::new(bytes))?;
+        Ok(Self {
+            inner,
+            available: true,
+            encrypted: false,
+            format_version: Some(format_version),
+            format_minor_version: Some(format_minor_version),
+            path: None,
+        })
+    }
+
+    /// Encode this baseline as uncompressed `SMCACHE14` bytes suitable for
+    /// [`Baseline::from_uncompressed_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Cache`] when the baseline is unavailable or
+    /// serialization fails.
+    pub fn to_uncompressed_bytes(&self) -> Result<Vec<u8>, Error> {
+        if !self.available {
+            return Err(Error::cache(
+                "cannot serialize an unavailable baseline; load or sync a baseline first",
+            ));
+        }
+        let versioned = DbCacheVersioned::current(self.inner.clone());
+        let codec = bincode::config::standard().with_variable_int_encoding();
+        let mut bytes = Vec::from(CACHE_MAGIC);
+        let payload = bincode::serde::encode_to_vec(&versioned, codec).map_err(|error| {
+            Error::with_source(
+                ErrorKind::Cache,
+                format!("failed to encode baseline cache: {error}"),
+                error,
+            )
+        })?;
+        bytes.extend_from_slice(&payload);
+        Ok(bytes)
     }
 
     /// Load a synchronized cache, validate its structure, and keep its internal
@@ -860,13 +921,16 @@ impl Baseline {
     ///
     /// Returns [`ErrorKind::Cache`] when the file cannot be read, its encryption
     /// configuration or key is wrong, or its encoded contents fail validation.
+    #[cfg(feature = "cache-io")]
     pub fn load(path: &Path, config: &Config) -> Result<Self, Error> {
-        let (inner, format_version, encrypted) = decode_cache(path, config.cache_encryption())?;
+        let (inner, format_version, format_minor_version, encrypted) =
+            decode_cache(path, config.cache_encryption())?;
         Ok(Self {
             inner,
             available: true,
             encrypted,
             format_version: Some(format_version),
+            format_minor_version: Some(format_minor_version),
             path: Some(path.to_path_buf()),
         })
     }
@@ -880,14 +944,17 @@ impl Baseline {
     ///
     /// Returns [`ErrorKind::Configuration`] when cache encryption is disabled,
     /// or [`ErrorKind::Cache`] when the cache cannot be authenticated or decoded.
+    #[cfg(feature = "cache-io")]
     pub fn load_with_key(path: &Path, config: &Config, key: &CacheKey) -> Result<Self, Error> {
         require_cache_encryption(config)?;
-        let (inner, format_version, encrypted) = decode_cache_with_key(path, key)?;
+        let (inner, format_version, format_minor_version, encrypted) =
+            decode_cache_with_key(path, key)?;
         Ok(Self {
             inner,
             available: true,
             encrypted,
             format_version: Some(format_version),
+            format_minor_version: Some(format_minor_version),
             path: Some(path.to_path_buf()),
         })
     }
@@ -901,6 +968,7 @@ impl Baseline {
     /// # Errors
     ///
     /// Returns [`ErrorKind::Cache`] for any failure other than a missing file.
+    #[cfg(feature = "cache-io")]
     pub fn load_optional(path: &Path, config: &Config) -> Result<Self, Error> {
         match std::fs::metadata(path) {
             Ok(_) => Self::load(path, config),
@@ -922,6 +990,7 @@ impl Baseline {
     ///
     /// Returns [`ErrorKind::Configuration`] when cache encryption is disabled,
     /// or [`ErrorKind::Cache`] for any failure other than a missing file.
+    #[cfg(feature = "cache-io")]
     pub fn load_optional_with_key(
         path: &Path,
         config: &Config,
@@ -945,15 +1014,20 @@ impl Baseline {
     }
 
     /// Return whether the baseline is older than the supplied number of days.
+    ///
+    /// On `wasm32` targets without a host wall clock, staleness cannot be
+    /// measured and this method returns `false`.
     pub fn is_stale(&self, stale_days: u64) -> bool {
+        let Some(now) = now_unix_seconds() else {
+            return false;
+        };
         self.available
             && self
                 .inner
                 .metadata
                 .created_at_unix_secs
                 .is_none_or(|created_at| {
-                    now_unix_seconds()
-                        .checked_sub(created_at)
+                    now.checked_sub(created_at)
                         .is_none_or(|age| age > stale_days.saturating_mul(24 * 60 * 60))
                 })
     }
@@ -988,6 +1062,190 @@ impl Baseline {
     }
 }
 
+#[cfg(feature = "cache-io")]
+fn decode_cache(
+    path: &Path,
+    cache_encryption: bool,
+) -> Result<(InternalDbCache, u32, u32, bool), Error> {
+    let encoded = read_cache_bytes(path).map_err(|error| {
+        let detail = error.to_string();
+        Error::with_anyhow_source(
+            ErrorKind::Cache,
+            format!("failed to read {}: {detail}", path.display()),
+            error,
+        )
+    })?;
+    let encrypted = is_encrypted_cache_bytes(&encoded);
+    let decrypted = unprotect_cache_bytes(encoded, cache_encryption).map_err(|error| {
+        let detail = error.to_string();
+        Error::with_anyhow_source(
+            ErrorKind::Cache,
+            format!("failed to unlock {}: {detail}", path.display()),
+            error,
+        )
+    })?;
+    decode_cache_payload(path, decrypted, encrypted)
+}
+
+/// Decode a compressed cache payload, enforcing the magic header, format
+/// version, decoded-size limit, and absence of trailing data.
+#[cfg(feature = "cache-io")]
+fn decode_cache_payload(
+    path: &Path,
+    decrypted: Vec<u8>,
+    encrypted: bool,
+) -> Result<(InternalDbCache, u32, u32, bool), Error> {
+    let decrypted = Zeroizing::new(decrypted);
+    let decoder = zstd::stream::Decoder::new(std::io::Cursor::new(decrypted)).map_err(|error| {
+        Error::with_source(
+            ErrorKind::Cache,
+            format!("{}: zstd initialization failed", path.display()),
+            error,
+        )
+    })?;
+    let label = path.display().to_string();
+    let (cache, format_version, format_minor_version) =
+        decode_uncompressed_cache_reader(&label, decoder)?;
+    Ok((cache, format_version, format_minor_version, encrypted))
+}
+
+/// Decode an uncompressed `SMCACHE14` stream, enforcing the magic header,
+/// format version, decoded-size limit, and absence of trailing data.
+fn decode_uncompressed_cache_reader<R: Read>(
+    source_label: &str,
+    reader: R,
+) -> Result<(InternalDbCache, u32, u32), Error> {
+    let mut decoder = reader.take(MAX_CACHE_DECODE_BYTES as u64 + 1);
+    let mut header = Vec::with_capacity(CACHE_MAGIC.len());
+    decoder
+        .by_ref()
+        .take(CACHE_MAGIC.len() as u64)
+        .read_to_end(&mut header)
+        .map_err(|error| {
+            Error::with_source(
+                ErrorKind::Cache,
+                format!("{source_label} is truncated or corrupted"),
+                error,
+            )
+        })?;
+    if header.len() < CACHE_MAGIC.len() && CACHE_MAGIC.starts_with(&header) {
+        return Err(Error::cache(format!(
+            "{source_label} is truncated or corrupted"
+        )));
+    }
+    if header != CACHE_MAGIC {
+        return Err(Error::cache(format!(
+            "{source_label} uses an unsupported cache format; run `safe-migrate sync`"
+        )));
+    }
+    let codec = bincode::config::standard()
+        .with_variable_int_encoding()
+        .with_limit::<MAX_CACHE_DECODE_BYTES>();
+    let versioned: DbCacheVersioned = bincode::serde::decode_from_std_read(&mut decoder, codec)
+        .map_err(|error| {
+            let is_unknown_version_variant = match &error {
+                bincode::error::DecodeError::UnexpectedVariant {
+                    type_name: "DbCacheVersioned",
+                    ..
+                } => true,
+                bincode::error::DecodeError::OtherString(msg) => {
+                    msg.contains("expected variant index 0 <= i < ")
+                }
+                _ => false,
+            };
+            if is_unknown_version_variant {
+                return Error::with_source(
+                    ErrorKind::Cache,
+                    format!(
+                        "{source_label} uses an unsupported cache format; run `safe-migrate sync`"
+                    ),
+                    error,
+                );
+            }
+            let detail = if matches!(&error, bincode::error::DecodeError::LimitExceeded) {
+                format!(
+                    "exceeds the {} MiB decoded-size limit",
+                    MAX_CACHE_DECODE_BYTES / (1024 * 1024)
+                )
+            } else {
+                error.to_string()
+            };
+            Error::with_source(
+                ErrorKind::Cache,
+                format!("{source_label} is corrupted (bincode): {detail}"),
+                error,
+            )
+        })?;
+    let remaining_before_trailing = decoder.limit();
+    std::io::copy(&mut decoder, &mut std::io::sink()).map_err(|error| {
+        Error::with_source(
+            ErrorKind::Cache,
+            format!("{source_label} is corrupted while decompressing"),
+            error,
+        )
+    })?;
+    let decompressed = (MAX_CACHE_DECODE_BYTES as u64 + 1) - decoder.limit();
+    if decompressed > MAX_CACHE_DECODE_BYTES as u64 {
+        return Err(Error::cache(format!(
+            "{source_label} exceeds the {} MiB decoded-size limit",
+            MAX_CACHE_DECODE_BYTES / (1024 * 1024)
+        )));
+    }
+    if decoder.limit() != remaining_before_trailing {
+        return Err(Error::cache(format!(
+            "{source_label} contains trailing payload data"
+        )));
+    }
+    let format_version = versioned.format_version();
+    let format_minor_version = versioned.minor_version();
+    if format_version != CACHE_FORMAT_VERSION {
+        return Err(Error::cache(format!(
+            "{source_label} has a mismatched cache format header"
+        )));
+    }
+    let cache = versioned.into_cache().map_err(Error::cache)?;
+    Ok((cache, format_version, format_minor_version))
+}
+
+#[cfg(feature = "cache-io")]
+fn decode_cache_with_key(
+    path: &Path,
+    key: &CacheKey,
+) -> Result<(InternalDbCache, u32, u32, bool), Error> {
+    let encoded = read_cache_bytes(path).map_err(|error| {
+        let detail = error.to_string();
+        Error::with_anyhow_source(
+            ErrorKind::Cache,
+            format!("failed to read {}: {detail}", path.display()),
+            error,
+        )
+    })?;
+    let decrypted = unprotect_cache_bytes_with_key(encoded, key.expose()).map_err(|error| {
+        let detail = error.to_string();
+        Error::with_anyhow_source(
+            ErrorKind::Cache,
+            format!("failed to unlock {}: {detail}", path.display()),
+            error,
+        )
+    })?;
+    decode_cache_payload(path, decrypted, true)
+}
+
+fn now_unix_seconds() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "cache-io")]
 fn require_cache_encryption(config: &Config) -> Result<(), Error> {
     if config.cache_encryption() {
         Ok(())
@@ -1091,6 +1349,8 @@ pub struct BaselineContents {
     pub views: usize,
     /// Number of materialized views.
     pub materialized_views: usize,
+    /// Number of foreign tables.
+    pub foreign_tables: usize,
     /// Number of relation columns.
     pub columns: usize,
     /// Number of indexes.
@@ -1123,6 +1383,12 @@ pub struct BaselineContents {
     pub dependencies: usize,
     /// Number of inheritance edges.
     pub inheritances: usize,
+    /// Number of extended statistics objects.
+    pub extended_statistics: usize,
+    /// Number of casts in the cast catalogue.
+    pub casts: usize,
+    /// Number of routine body dependency edges.
+    pub routine_dependencies: usize,
 }
 
 /// Redacted baseline inspection suitable for display or serialization.
@@ -1135,6 +1401,8 @@ pub struct BaselineInspection {
     pub path: Option<String>,
     /// On-disk cache format version, when a cache is present.
     pub format_version: Option<u32>,
+    /// Minor cache format version (e.g. `0` for V14), when a cache is present.
+    pub format_minor_version: Option<u32>,
     /// Whether the source cache was encrypted.
     pub encrypted: bool,
     /// Baseline creation time as Unix seconds.
@@ -1180,18 +1448,23 @@ pub enum BaselineSchemaScope {
 }
 
 impl BaselineInspection {
+    /// Summarizes object counts, catalog coverage, and server metadata from a loaded [`Baseline`] cache.
     fn from_baseline(baseline: &Baseline) -> Self {
         let cache = &baseline.inner;
         let mut tables = 0;
         let mut views = 0;
         let mut materialized_views = 0;
+        let mut foreign_tables = 0;
         let mut columns = 0;
+        let mut extended_statistics = 0;
         for relation in cache.relations.values() {
             columns += relation.columns.len();
+            extended_statistics += relation.extended_statistics.len();
             match relation.kind {
                 RelationKind::Table => tables += 1,
                 RelationKind::View => views += 1,
                 RelationKind::MaterializedView => materialized_views += 1,
+                RelationKind::ForeignTable => foreign_tables += 1,
             }
         }
         let mut functions = 0;
@@ -1213,12 +1486,15 @@ impl BaselineInspection {
                 .as_ref()
                 .map(|path| path.display().to_string()),
             format_version: baseline.format_version,
+            format_minor_version: baseline.format_minor_version,
             encrypted: baseline.encrypted,
             created_at_unix_secs: cache.metadata.created_at_unix_secs,
-            age_seconds: cache
-                .metadata
-                .created_at_unix_secs
-                .and_then(|created_at| now_unix_seconds().checked_sub(created_at)),
+            age_seconds: now_unix_seconds().and_then(|now| {
+                cache
+                    .metadata
+                    .created_at_unix_secs
+                    .and_then(|created_at| now.checked_sub(created_at))
+            }),
             source_database: cache.metadata.source_database.clone(),
             schemas: cache.metadata.schemas.clone(),
             coverage: BaselineCoverage {
@@ -1249,6 +1525,7 @@ impl BaselineInspection {
                 tables,
                 views,
                 materialized_views,
+                foreign_tables,
                 columns,
                 indexes: cache.indexes.len(),
                 foreign_keys: cache.foreign_keys.len(),
@@ -1265,6 +1542,9 @@ impl BaselineInspection {
                 roles: cache.roles.len(),
                 dependencies: cache.dependencies.len(),
                 inheritances: cache.inheritances.len(),
+                extended_statistics,
+                casts: cache.casts.as_ref().map_or(0, |c| c.entries().len()),
+                routine_dependencies: cache.routine_dependencies.len(),
             },
         }
     }
@@ -1285,7 +1565,7 @@ pub struct Rule {
     /// Default severity before confidence adjustment.
     pub default_tier: Tier,
     /// Recommended remediation.
-    pub remediation: String,
+    pub recipe: String,
     /// Configuration fields accepted by this rule.
     pub supported_configuration_fields: Vec<RuleConfigurationField>,
     /// Whether the rule is enabled by the supplied configuration.
@@ -1337,16 +1617,48 @@ pub fn validate_config(config: &Config) -> Result<(), Error> {
             "toast_width_threshold_bytes must be greater than zero",
         ));
     }
-    let assumed_version = config.assumed_postgres_version();
-    if assumed_version != 100_000 && !(140_000..=180_999).contains(&assumed_version) {
+    if let Some(assumed_version) = config.assumed_postgres_version()
+        && !crate::_internal::db::cache::is_supported_postgres_version(assumed_version)
+    {
         return Err(Error::configuration(
-            "assume_pg_version must be 100000 (the conservative no-baseline default) or a PostgreSQL 14–18 version number",
+            "assume_pg_version must be a PostgreSQL 14–18 version number",
+        ));
+    }
+    if let Some(target_database) = config.target_database()
+        && target_database.trim().is_empty()
+    {
+        return Err(Error::configuration(
+            "target_database must name a database when it is set",
         ));
     }
     config
         .validate_rule_ids(registry::primary_rule_ids())
         .and_then(|_| config.sync_schemas(None).map(|_| ()))?;
     registry::validate_rule_configuration(config).map_err(Error::configuration)
+}
+
+fn materialize_rule(config: &Config, descriptor: &registry::RuleDescriptor) -> Rule {
+    Rule {
+        id: descriptor.id.to_owned(),
+        title: descriptor.title.to_owned(),
+        summary: descriptor.summary.to_owned(),
+        impact: descriptor.impact.to_owned(),
+        default_tier: descriptor.default_tier().into(),
+        recipe: descriptor.recipe().to_owned(),
+        supported_configuration_fields: descriptor
+            .supported_configuration_fields
+            .iter()
+            .copied()
+            .map(RuleConfigurationField::from)
+            .collect(),
+        enabled: !config.is_rule_disabled(descriptor.id),
+        tier1_threshold_rows: descriptor
+            .supports(InternalRuleConfigurationField::Tier1ThresholdRows)
+            .then(|| config.rule_tier1_threshold(descriptor.id)),
+        tier2_threshold_rows: descriptor
+            .supports(InternalRuleConfigurationField::Tier2ThresholdRows)
+            .then(|| config.rule_tier2_threshold(descriptor.id)),
+    }
 }
 
 /// Return every primary rule with its effective configuration.
@@ -1358,27 +1670,7 @@ pub fn rules(config: &Config) -> Result<Vec<Rule>, Error> {
     validate_config(config)?;
     Ok(registry::PRIMARY_RULES
         .iter()
-        .map(|descriptor| Rule {
-            id: descriptor.id.to_owned(),
-            title: descriptor.title.to_owned(),
-            summary: descriptor.summary.to_owned(),
-            impact: descriptor.impact.to_owned(),
-            default_tier: descriptor.default_tier().into(),
-            remediation: descriptor.recipe().to_owned(),
-            supported_configuration_fields: descriptor
-                .supported_configuration_fields
-                .iter()
-                .copied()
-                .map(RuleConfigurationField::from)
-                .collect(),
-            enabled: !config.is_rule_disabled(descriptor.id),
-            tier1_threshold_rows: descriptor
-                .supports(InternalRuleConfigurationField::Tier1ThresholdRows)
-                .then(|| config.rule_tier1_threshold(descriptor.id)),
-            tier2_threshold_rows: descriptor
-                .supports(InternalRuleConfigurationField::Tier2ThresholdRows)
-                .then(|| config.rule_tier2_threshold(descriptor.id)),
-        })
+        .map(|descriptor| materialize_rule(config, descriptor))
         .collect())
 }
 
@@ -1389,24 +1681,25 @@ pub fn rules(config: &Config) -> Result<Vec<Rule>, Error> {
 /// Returns [`ErrorKind::Configuration`] when `config` is invalid, or
 /// [`ErrorKind::UnknownRule`] when `rule_id` is not registered.
 pub fn rule(config: &Config, rule_id: &str) -> Result<Rule, Error> {
-    rules(config)?
-        .into_iter()
-        .find(|rule| rule.id == rule_id)
-        .ok_or_else(|| Error::new(ErrorKind::UnknownRule, rule_id))
+    validate_config(config)?;
+    let descriptor = registry::find_primary_rule(rule_id)
+        .ok_or_else(|| Error::new(ErrorKind::UnknownRule, rule_id))?;
+    Ok(materialize_rule(config, descriptor))
 }
 
 /// Synchronize PostgreSQL metadata into a cache that can later be loaded as a
 /// [`Baseline`].
 ///
-/// The connection is read from `DATABASE_URL` and must target localhost or a
-/// Unix socket. Encrypted caches read `SAFE_MIGRATE_CACHE_KEY` from the process
-/// environment.
+/// The connection is read from `DATABASE_URL` and must target localhost, a
+/// Unix socket, or a remote host over TLS (`sslmode=require|verify-ca|verify-full`).
+/// Encrypted caches read `SAFE_MIGRATE_CACHE_KEY` from the process environment.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorKind::Configuration`] for invalid settings and
 /// [`ErrorKind::Sync`] when the connection, catalog read, or durable cache
 /// replacement fails.
+#[cfg(feature = "sync")]
 pub fn sync(out: &Path, config: &Config, schemas: Option<&[String]>) -> Result<(), Error> {
     validate_config(config)?;
     let schemas = config.sync_schemas(schemas)?;
@@ -1427,6 +1720,7 @@ pub fn sync(out: &Path, config: &Config, schemas: Option<&[String]>) -> Result<(
 /// Returns [`ErrorKind::Configuration`] for invalid settings or an inconsistent
 /// cache-key choice, and [`ErrorKind::Sync`] for connection, catalog, or cache
 /// replacement failures.
+#[cfg(feature = "sync")]
 pub fn sync_with_secrets(
     out: &Path,
     config: &Config,
@@ -1498,175 +1792,22 @@ pub fn analyze_chain(
         .collect();
     let mut state =
         InternalAnalysisState::try_with_baseline(baseline.inner.clone(), baseline.available)
-            .map_err(Error::cache)?;
+            .map_err(Error::cache)?
+            .with_asserted_pg_version(config.assumed_postgres_version());
     let engine = SafeMigrateEngine::new(config.clone());
     let inner = engine
         .analyze_chain_outcome_with_locations(&files, &mut state)
         .map_err(Error::analysis)?;
+    let not_evaluated = state.not_evaluated().to_vec();
     let mut outcome =
         AnalysisOutcome::from_internal(inner, baseline.report(config.stale_stats_days()));
+    outcome.not_evaluated = not_evaluated;
     if baseline_unavailable {
         outcome = outcome.with_evidence(EvidenceCode::BaselineUnavailable, EvidenceScope::Chain);
     } else if baseline_stale {
         outcome = outcome.with_evidence(EvidenceCode::BaselineStale, EvidenceScope::Chain);
     }
     Ok(outcome)
-}
-
-fn decode_cache(
-    path: &Path,
-    cache_encryption: bool,
-) -> Result<(InternalDbCache, u32, bool), Error> {
-    let encoded = read_cache_bytes(path).map_err(|error| {
-        let detail = error.to_string();
-        Error::with_anyhow_source(
-            ErrorKind::Cache,
-            format!("failed to read {}: {detail}", path.display()),
-            error,
-        )
-    })?;
-    let encrypted = is_encrypted_cache_bytes(&encoded);
-    let decrypted = unprotect_cache_bytes(encoded, cache_encryption).map_err(|error| {
-        let detail = error.to_string();
-        Error::with_anyhow_source(
-            ErrorKind::Cache,
-            format!("failed to unlock {}: {detail}", path.display()),
-            error,
-        )
-    })?;
-    decode_cache_payload(path, decrypted, encrypted)
-}
-
-fn decode_cache_payload(
-    path: &Path,
-    decrypted: Vec<u8>,
-    encrypted: bool,
-) -> Result<(InternalDbCache, u32, bool), Error> {
-    let decrypted = Zeroizing::new(decrypted);
-    let decoder = zstd::stream::Decoder::new(std::io::Cursor::new(decrypted)).map_err(|error| {
-        Error::with_source(
-            ErrorKind::Cache,
-            format!("{}: zstd initialization failed", path.display()),
-            error,
-        )
-    })?;
-    let mut decoder = decoder.take(MAX_CACHE_DECODE_BYTES as u64 + 1);
-    let mut header = Vec::with_capacity(CACHE_V8_MAGIC.len());
-    decoder
-        .by_ref()
-        .take(CACHE_V8_MAGIC.len() as u64)
-        .read_to_end(&mut header)
-        .map_err(|error| {
-            Error::with_source(
-                ErrorKind::Cache,
-                format!("{} is truncated or corrupted", path.display()),
-                error,
-            )
-        })?;
-    if header.len() < CACHE_V8_MAGIC.len() && CACHE_V8_MAGIC.starts_with(&header) {
-        return Err(Error::cache(format!(
-            "{} is truncated or corrupted",
-            path.display()
-        )));
-    }
-    if header != CACHE_V8_MAGIC {
-        return Err(Error::cache(format!(
-            "{} uses an unsupported cache format; run `safe-migrate sync`",
-            path.display()
-        )));
-    }
-    let codec = bincode::config::standard()
-        .with_variable_int_encoding()
-        .with_limit::<MAX_CACHE_DECODE_BYTES>();
-    let versioned: DbCacheVersioned = bincode::serde::decode_from_std_read(&mut decoder, codec)
-        .map_err(|error| {
-            let detail = if matches!(&error, bincode::error::DecodeError::LimitExceeded) {
-                format!(
-                    "exceeds the {} MiB decoded-size limit",
-                    MAX_CACHE_DECODE_BYTES / (1024 * 1024)
-                )
-            } else {
-                error.to_string()
-            };
-            Error::with_source(
-                ErrorKind::Cache,
-                format!("{} is corrupted (bincode): {detail}", path.display()),
-                error,
-            )
-        })?;
-    let remaining_before_trailing = decoder.limit();
-    std::io::copy(&mut decoder, &mut std::io::sink()).map_err(|error| {
-        Error::with_source(
-            ErrorKind::Cache,
-            format!("{} is corrupted while decompressing", path.display()),
-            error,
-        )
-    })?;
-    let decompressed = (MAX_CACHE_DECODE_BYTES as u64 + 1) - decoder.limit();
-    if decompressed > MAX_CACHE_DECODE_BYTES as u64 {
-        return Err(Error::cache(format!(
-            "{} exceeds the {} MiB decoded-size limit",
-            path.display(),
-            MAX_CACHE_DECODE_BYTES / (1024 * 1024)
-        )));
-    }
-    if decoder.limit() != remaining_before_trailing {
-        return Err(Error::cache(format!(
-            "{} contains trailing payload data",
-            path.display()
-        )));
-    }
-    let format_version = versioned.format_version();
-    if format_version != CACHE_FORMAT_VERSION {
-        return Err(Error::cache(format!(
-            "{} has a mismatched cache format header",
-            path.display()
-        )));
-    }
-    let cache = versioned.into_cache().map_err(Error::cache)?;
-    Ok((cache, format_version, encrypted))
-}
-
-fn decode_cache_with_key(
-    path: &Path,
-    key: &CacheKey,
-) -> Result<(InternalDbCache, u32, bool), Error> {
-    let encoded = read_cache_bytes(path).map_err(|error| {
-        let detail = error.to_string();
-        Error::with_anyhow_source(
-            ErrorKind::Cache,
-            format!("failed to read {}: {detail}", path.display()),
-            error,
-        )
-    })?;
-    let decrypted = unprotect_cache_bytes_with_key(encoded, key.expose()).map_err(|error| {
-        let detail = error.to_string();
-        Error::with_anyhow_source(
-            ErrorKind::Cache,
-            format!("failed to unlock {}: {detail}", path.display()),
-            error,
-        )
-    })?;
-    decode_cache_payload(path, decrypted, true)
-}
-
-fn now_unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-impl AnalysisOutcome {
-    fn from_internal(inner: InternalOutcome<InternalFinding>, baseline: BaselineReport) -> Self {
-        Self {
-            findings: inner.findings.iter().map(Finding::from).collect(),
-            confidence: inner.confidence.clone().into(),
-            evidence: inner.evidence.iter().map(Evidence::from).collect(),
-            baseline,
-            inner,
-        }
-    }
 }
 
 fn format_timeout(timeout_ms: Option<u64>) -> String {
@@ -1689,27 +1830,21 @@ fn markdown_inline_code(value: &str) -> String {
 impl From<&InternalFinding> for Finding {
     fn from(finding: &InternalFinding) -> Self {
         let violation = &finding.violation;
-        let descriptor = registry::find_primary_rule(violation.rule_id);
         Self {
             rule_id: violation.rule_id.to_owned(),
-            operation_kind: (&violation.operation_kind).into(),
             object_kind: (&violation.object_kind).into(),
             object_name: violation.object_name.clone(),
             tier: violation.tier.clone().into(),
             reason: violation.reason.clone(),
             recipe: violation.recipe.to_owned(),
-            dedup_key: violation.dedup_key.clone(),
             sql: violation.sql.clone(),
-            foreign_key_dependency_related: violation.fk_dependency_related,
-            rule_title: descriptor.map(|descriptor| descriptor.title.to_owned()),
-            rule_summary: descriptor.map(|descriptor| descriptor.summary.to_owned()),
-            impact: descriptor.map(|descriptor| descriptor.impact.to_owned()),
             location: finding.location.as_ref().map(|location| SourceLocation {
                 file: location.file.clone(),
                 line: location.line,
                 column: location.column,
             }),
             statement_index: finding.statement_index,
+            certainty: finding.certainty,
         }
     }
 }
@@ -1754,57 +1889,8 @@ impl From<InternalRuleConfigurationField> for RuleConfigurationField {
     }
 }
 
-impl From<&InternalOperationKind> for OperationKind {
-    fn from(value: &InternalOperationKind) -> Self {
-        match value {
-            InternalOperationKind::DropColumn => Self::DropColumn,
-            InternalOperationKind::DropTable => Self::DropTable,
-            InternalOperationKind::DropIndex => Self::DropIndex,
-            InternalOperationKind::DropView => Self::DropView,
-            InternalOperationKind::DropMaterializedView => Self::DropMaterializedView,
-            InternalOperationKind::DropFunction => Self::DropFunction,
-            InternalOperationKind::DropProcedure => Self::DropProcedure,
-            InternalOperationKind::DropSchema => Self::DropSchema,
-            InternalOperationKind::DropDatabase => Self::DropDatabase,
-            InternalOperationKind::DropSequence => Self::DropSequence,
-            InternalOperationKind::DropDomain => Self::DropDomain,
-            InternalOperationKind::DropType => Self::DropType,
-            InternalOperationKind::DropPublication => Self::DropPublication,
-            InternalOperationKind::DropTrigger => Self::DropTrigger,
-            InternalOperationKind::DropPolicy => Self::DropPolicy,
-            InternalOperationKind::AddColumn => Self::AddColumn,
-            InternalOperationKind::AlterColumnType => Self::AlterColumnType,
-            InternalOperationKind::AddConstraint => Self::AddConstraint,
-            InternalOperationKind::CreateIndex => Self::CreateIndex,
-            InternalOperationKind::CreateTable => Self::CreateTable,
-            InternalOperationKind::CreateView => Self::CreateView,
-            InternalOperationKind::AlterFunction => Self::AlterFunction,
-            InternalOperationKind::AlterProcedure => Self::AlterProcedure,
-            InternalOperationKind::RefreshMaterializedView => Self::RefreshMaterializedView,
-            InternalOperationKind::AttachPartition => Self::AttachPartition,
-            InternalOperationKind::DetachPartition => Self::DetachPartition,
-            InternalOperationKind::VacuumFull => Self::VacuumFull,
-            InternalOperationKind::LockTable => Self::LockTable,
-            InternalOperationKind::TruncateTable => Self::TruncateTable,
-            InternalOperationKind::Grant => Self::Grant,
-            InternalOperationKind::AlterType => Self::AlterType,
-            InternalOperationKind::CreatePolicy => Self::CreatePolicy,
-            InternalOperationKind::DisableTrigger => Self::DisableTrigger,
-            InternalOperationKind::EnableTrigger => Self::EnableTrigger,
-            InternalOperationKind::Rename => Self::Rename,
-            InternalOperationKind::OpaqueSql => Self::OpaqueSql,
-            InternalOperationKind::CreateSchema => Self::CreateSchema,
-            InternalOperationKind::SetDefault => Self::SetDefault,
-            InternalOperationKind::CreateSequence => Self::CreateSequence,
-            InternalOperationKind::Conflict => Self::Conflict,
-            InternalOperationKind::Irreversible => Self::Irreversible,
-            InternalOperationKind::UnresolvedReference => Self::UnresolvedReference,
-            InternalOperationKind::Other(name) => Self::Other(name.clone()),
-        }
-    }
-}
-
 impl From<&InternalObjectKind> for ObjectKind {
+    /// Converts an internal `InternalObjectKind` into the public API [`ObjectKind`].
     fn from(value: &InternalObjectKind) -> Self {
         match value {
             InternalObjectKind::Table => Self::Table,
@@ -1818,10 +1904,12 @@ impl From<&InternalObjectKind> for ObjectKind {
             InternalObjectKind::Schema => Self::Schema,
             InternalObjectKind::Role => Self::Role,
             InternalObjectKind::Publication => Self::Publication,
+            InternalObjectKind::Subscription => Self::Subscription,
             InternalObjectKind::Database => Self::Database,
             InternalObjectKind::Domain => Self::Domain,
             InternalObjectKind::Policy => Self::Policy,
             InternalObjectKind::Type => Self::Type,
+            InternalObjectKind::Extension => Self::Extension,
             InternalObjectKind::Opaque => Self::Opaque,
             InternalObjectKind::Unknown => Self::Unknown,
         }
@@ -1857,7 +1945,10 @@ impl From<internal_evidence::EvidenceCode> for EvidenceCode {
             internal_evidence::EvidenceCode::TransactionStateUnknown => {
                 Self::TransactionStateUnknown
             }
+            internal_evidence::EvidenceCode::TransactionAborted => Self::TransactionAborted,
             internal_evidence::EvidenceCode::UnmodeledState => Self::UnmodeledState,
+            // Only used as a `not_evaluated` cause, not an evidence record.
+            internal_evidence::EvidenceCode::LockPredictionUnavailable => Self::UnmodeledState,
         }
     }
 }
@@ -1873,6 +1964,7 @@ impl From<EvidenceCode> for internal_evidence::EvidenceCode {
             EvidenceCode::UnresolvedReference => Self::UnresolvedReference,
             EvidenceCode::UnknownObjectState => Self::UnknownObjectState,
             EvidenceCode::TransactionStateUnknown => Self::TransactionStateUnknown,
+            EvidenceCode::TransactionAborted => Self::TransactionAborted,
             EvidenceCode::UnmodeledState => Self::UnmodeledState,
         }
     }
@@ -1916,5 +2008,81 @@ mod tests {
             markdown_inline_code("cache\x1b[2J\r\n`"),
             "cache\\u{1b}[2J  '"
         );
+    }
+
+    #[test]
+    fn unknown_minor_cache_variant_reports_unsupported_format_instead_of_corruption() {
+        let mut raw = crate::_internal::db::cache::CACHE_MAGIC.to_vec();
+        raw.extend_from_slice(&[99, 0, 0, 0]);
+        let err = Baseline::from_uncompressed_bytes(&raw)
+            .expect_err("unknown DbCacheVersioned variant should fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uses an unsupported cache format; run `safe-migrate sync`"),
+            "unexpected error message: {msg}"
+        );
+
+        #[cfg(feature = "cache-io")]
+        {
+            let payload = zstd::stream::encode_all(std::io::Cursor::new(raw), 1)
+                .expect("zstd encode should succeed");
+            let err = decode_cache_payload(Path::new("future_minor.cache"), payload, false)
+                .expect_err("unknown DbCacheVersioned variant should fail closed");
+            assert!(
+                err.to_string()
+                    .contains("uses an unsupported cache format; run `safe-migrate sync`"),
+                "unexpected error message: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncompressed_baseline_round_trips_and_rejects_invalid_inputs() {
+        let unavailable_err = Baseline::unavailable()
+            .to_uncompressed_bytes()
+            .expect_err("unavailable baseline must not serialize");
+        assert_eq!(unavailable_err.kind(), ErrorKind::Cache);
+
+        let mut cache = crate::common::synced_cache();
+        cache.metadata.source_database = Some("demo_app".to_string());
+        cache.metadata.created_at_unix_secs = now_unix_seconds();
+        let original = Baseline {
+            inner: cache,
+            available: true,
+            encrypted: false,
+            format_version: Some(CACHE_FORMAT_VERSION),
+            format_minor_version: Some(0),
+            path: None,
+        };
+
+        let bytes = original
+            .to_uncompressed_bytes()
+            .expect("available baseline should serialize");
+        assert!(bytes.starts_with(CACHE_MAGIC));
+
+        let decoded = Baseline::from_uncompressed_bytes(&bytes)
+            .expect("serialized baseline should decode in memory");
+        assert!(decoded.is_available());
+        let inspection = decoded.inspect();
+        assert_eq!(inspection.format_version, Some(CACHE_FORMAT_VERSION));
+        assert_eq!(inspection.source_database.as_deref(), Some("demo_app"));
+        assert!(!inspection.encrypted);
+
+        let mut trailing = bytes.clone();
+        trailing.push(0xAA);
+        let trailing_err = Baseline::from_uncompressed_bytes(&trailing)
+            .expect_err("trailing payload bytes must fail closed");
+        assert_eq!(trailing_err.kind(), ErrorKind::Cache);
+        assert!(trailing_err.to_string().contains("trailing payload data"));
+
+        let truncated_err = Baseline::from_uncompressed_bytes(&CACHE_MAGIC[..4])
+            .expect_err("truncated header must fail closed");
+        assert_eq!(truncated_err.kind(), ErrorKind::Cache);
+        assert!(truncated_err.to_string().contains("truncated or corrupted"));
+
+        let legacy_err = Baseline::from_uncompressed_bytes(b"SMCACHE13legacy")
+            .expect_err("legacy magic must fail closed");
+        assert_eq!(legacy_err.kind(), ErrorKind::Cache);
+        assert!(legacy_err.to_string().contains("unsupported cache format"));
     }
 }

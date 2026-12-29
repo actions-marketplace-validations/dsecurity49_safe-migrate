@@ -1,10 +1,15 @@
+//! Relation catalog model ([`RelationState`], [`RelationOverlay`], [`RelationKind`], [`Persistence`]).
+//!
+//! Represents tables, partitioned tables, views, and materialized views along with their columns,
+//! row-security flags, policies, rewrite rules, extended statistics, and table privileges.
+
 use crate::_internal::analysis::expr_ir::ExprIr;
 use crate::_internal::ast::identifiers::ObjectId;
 use crate::_internal::model::column::Column;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum Privilege {
     Select,
     Insert,
@@ -19,23 +24,37 @@ pub(crate) enum Privilege {
     /// Keep this variant after the historical variants so V6 cache enum
     /// discriminants remain stable for caches written before PostgreSQL 17.
     Maintain,
+    /// Schema, sequence, and type USAGE privilege (Cache V14+).
+    Usage,
+    /// Schema CREATE privilege (Cache V14+).
+    Create,
+    /// Routine EXECUTE privilege (Cache V14+).
+    Execute,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub(crate) struct PrivilegeMatrix {
     /// Maps role identity to the set of privileges they possess on this relation
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map_of_sets")]
     pub grants: HashMap<ObjectId, HashSet<Privilege>>,
     /// Maps role identity to privileges that role may re-grant. This is kept
     /// separate from effective privileges because PostgreSQL can revoke the
     /// grant option while retaining the privilege itself.
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map_of_sets")]
     pub grant_options: HashMap<ObjectId, HashSet<Privilege>>,
     /// Grant provenance keyed by `(grantee, privilege)`.  PostgreSQL uses the
     /// grantor identity when processing targeted REVOKE/CASCADE operations;
     /// retaining it prevents those transitions from silently removing an
     /// unrelated grant.
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map_of_sets"
+    )]
     pub grantors: HashMap<(ObjectId, Privilege), HashSet<ObjectId>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map_of_sets"
+    )]
     pub grant_option_grantors: HashMap<(ObjectId, Privilege), HashSet<ObjectId>>,
 }
 
@@ -88,6 +107,9 @@ impl PrivilegeMatrix {
                 for p in privileges {
                     owned.remove(p);
                 }
+            }
+            if owned.is_empty() {
+                self.grants.remove(role);
             }
         }
         // PostgreSQL cannot retain a re-grant capability after the underlying
@@ -268,6 +290,8 @@ impl PrivilegeMatrix {
         }
     }
 
+    /// Revokes one grantor's contribution; provenance-free rows lose the
+    /// effective grant because another source cannot be proven.
     pub(crate) fn revoke_from(
         &mut self,
         role: &ObjectId,
@@ -306,11 +330,17 @@ impl PrivilegeMatrix {
             if remove_effective {
                 if let Some(owned) = self.grants.get_mut(role) {
                     owned.remove(privilege);
+                    if owned.is_empty() {
+                        self.grants.remove(role);
+                    }
                 }
                 if !self.grant_option_grantors.contains_key(&key)
                     && let Some(options) = self.grant_options.get_mut(role)
                 {
                     options.remove(privilege);
+                    if options.is_empty() {
+                        self.grant_options.remove(role);
+                    }
                 }
             }
         }
@@ -358,6 +388,8 @@ impl PrivilegeMatrix {
         }
     }
 
+    /// Removes one grantor's grant option, clearing the option when no
+    /// source remains.
     pub(crate) fn revoke_grant_option_from(
         &mut self,
         role: &ObjectId,
@@ -407,6 +439,71 @@ pub(crate) enum RelationKind {
     Table,
     View,
     MaterializedView,
+    /// `pg_class.relkind = 'f'`.
+    ForeignTable,
+}
+
+impl RelationKind {
+    /// A foreign table is a table for `DROP`, `TRUNCATE`, `PARTITION OF` and
+    /// `INHERITS`; the server rejects it for locking and foreign-key targets.
+    pub(crate) fn is_table_like(&self) -> bool {
+        matches!(self, Self::Table | Self::ForeignTable)
+    }
+}
+
+/// Whether a view's defining query is automatically updatable, which its
+/// `check_option` option requires. `Unknown` covers a view whose definition
+/// the analyzer did not see, such as one synchronized from the catalog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ViewUpdatability {
+    #[default]
+    Unknown,
+    Updatable,
+    NotUpdatable(ViewUpdatabilityReason),
+}
+
+/// Why PostgreSQL's `view_query_is_auto_updatable(query, true)` rejects a view
+/// query, which `check_option` requires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ViewUpdatabilityReason {
+    Distinct,
+    GroupBy,
+    Having,
+    SetOperation,
+    With,
+    Limit,
+    Aggregate,
+    Window,
+    SingleRelation,
+    Tablesample,
+    NoUpdatableColumns,
+}
+
+impl ViewUpdatabilityReason {
+    /// The hint PostgreSQL reports alongside the refusal.
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Distinct => "Views containing DISTINCT are not automatically updatable.",
+            Self::GroupBy => "Views containing GROUP BY are not automatically updatable.",
+            Self::Having => "Views containing HAVING are not automatically updatable.",
+            Self::SetOperation => {
+                "Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable."
+            }
+            Self::With => "Views containing WITH are not automatically updatable.",
+            Self::Limit => "Views containing LIMIT or OFFSET are not automatically updatable.",
+            Self::Aggregate => {
+                "Views that return aggregate functions are not automatically updatable."
+            }
+            Self::Window => "Views that return window functions are not automatically updatable.",
+            Self::SingleRelation => {
+                "Views that do not select from a single table or view are not automatically updatable."
+            }
+            Self::Tablesample => "Views containing TABLESAMPLE are not automatically updatable.",
+            Self::NoUpdatableColumns => {
+                "Views that have no updatable columns are not automatically updatable."
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +541,7 @@ pub(crate) enum GeneratedColumnKind {
 }
 
 impl GeneratedColumnKind {
+    #[cfg(feature = "sync")]
     pub(crate) fn from_pg_code(code: char) -> Option<Self> {
         match code {
             's' => Some(Self::Stored),
@@ -468,9 +566,11 @@ pub(crate) struct ExtendedStatisticsState {
     pub columns: Vec<String>,
     pub expressions: Option<String>,
     pub target: Option<i32>,
+    pub owner: Option<ObjectId>,
 }
 
 impl IdentityGeneration {
+    #[cfg(feature = "sync")]
     pub(crate) fn from_pg_code(code: char) -> Option<Self> {
         match code {
             'a' => Some(Self::Always),
@@ -481,6 +581,7 @@ impl IdentityGeneration {
 }
 
 impl RuleEnableMode {
+    #[cfg(feature = "sync")]
     pub(crate) fn from_pg_code(code: char) -> Option<Self> {
         match code {
             'O' => Some(Self::Origin),
@@ -504,7 +605,10 @@ pub(crate) struct RelationState {
     pub owner: ObjectId,
     pub columns: Vec<Column>,
     /// Missing entries mean inheritance provenance has not been captured.
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map"
+    )]
     pub column_inheritance: std::collections::HashMap<String, ColumnInheritance>,
     pub generation: u64,
     pub estimated_rows: Option<u64>,
@@ -514,15 +618,29 @@ pub(crate) struct RelationState {
     /// Present only for locally-created temporary relations.
     #[serde(default)]
     pub on_commit: Option<OnCommitAction>,
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_set")]
     pub triggers: HashSet<String>,
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_set")]
     pub policies: HashSet<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map"
+    )]
     pub rules: std::collections::HashMap<String, RuleEnableMode>,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map"
+    )]
     pub identity_columns: std::collections::HashMap<String, IdentityGeneration>,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map"
+    )]
     pub generated_columns: std::collections::HashMap<String, GeneratedColumnState>,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map"
+    )]
     pub extended_statistics: std::collections::HashMap<ObjectId, ExtendedStatisticsState>,
     pub last_analyze: Option<String>,
     pub last_autoanalyze: Option<String>,
@@ -531,6 +649,12 @@ pub(crate) struct RelationState {
     pub privileges: PrivilegeMatrix,
     pub partition_type: Option<String>, // e.g., "RANGE", "LIST", "HASH"
     pub partition_by: Option<String>,   // The partition key expression
+    /// Column keys resolved at visitor time — `(resolved_name, raw_spelling)`.
+    /// Populated when the original `CREATE TABLE` statement was parsed by the
+    /// simulator; empty for cache-hydrated relations (where `partition_by` is
+    /// the canonical fallback).
+    #[serde(skip)]
+    pub partition_keys: Vec<(String, String)>,
     #[serde(default)]
     pub partition_bound: Option<String>,
     /// PostgreSQL's effective partition predicate, including ancestor bounds.
@@ -541,6 +665,10 @@ pub(crate) struct RelationState {
     /// catalog did not provide this relation-specific fact; it is ignored for
     /// tables and ordinary views and treated conservatively for refreshes.
     pub is_populated: Option<bool>,
+    /// Whether a view is automatically updatable, which its `check_option`
+    /// option requires. `Unknown` for a view the analyzer did not create.
+    #[serde(default)]
+    pub view_updatability: ViewUpdatability,
     /// Physical/catalog attributes are optional for caches produced before
     /// this metadata was synchronized.
     #[serde(default)]
@@ -560,6 +688,43 @@ pub(crate) struct RelationState {
     /// Composite row type selected by `CREATE TABLE ... OF`.
     #[serde(default)]
     pub of_type: Option<ObjectId>,
+    /// Whether `columns` holds the complete attribute list. A relation built
+    /// from a projection the analyzer could not derive keeps only the columns
+    /// it could resolve, so an empty list need not mean the column is absent.
+    /// `sync` reads every attribute, so a hydrated relation is always complete.
+    #[serde(default = "columns_are_complete")]
+    pub columns_complete: bool,
+    /// Whether the relation has a TOAST table, from `pg_class.reltoastrelid`.
+    /// `None` means it is unknown (a relation created by the migration, whose
+    /// TOAST presence depends on its column types).
+    #[serde(default)]
+    pub has_toast_table: Option<bool>,
+    #[serde(skip)]
+    pub migration_added_columns: HashSet<String>,
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_set")]
+    pub on_delete_cascade_fks: HashSet<String>,
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_set")]
+    pub on_update_cascade_fks: HashSet<String>,
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map")]
+    pub policy_commands: HashMap<String, crate::_internal::analysis::facts::PolicyCommand>,
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map")]
+    pub policy_permissive: HashMap<String, bool>,
+    #[serde(serialize_with = "crate::_internal::db::cache::ordered_serde::serialize_map_of_sets")]
+    pub policy_columns: HashMap<String, HashSet<String>>,
+    /// Per-column planner statistics from `pg_stats`.
+    pub column_stats: BTreeMap<String, crate::_internal::model::column::ColumnStatsCache>,
+    /// Per-clause (`USING`, `WITH CHECK`) column dependencies for policies whose
+    /// clauses were observed separately, so `ALTER POLICY` replaces only the
+    /// supplied clause's dependencies.
+    #[serde(skip)]
+    pub policy_clause_columns: HashMap<String, (HashSet<String>, HashSet<String>)>,
+    /// Foreign server name from `pg_foreign_table` when `kind == RelationKind::ForeignTable`.
+    #[serde(default)]
+    pub foreign_server: Option<String>,
+}
+
+fn columns_are_complete() -> bool {
+    true
 }
 
 impl Default for RelationState {
@@ -587,18 +752,31 @@ impl Default for RelationState {
             privileges: PrivilegeMatrix::default(),
             partition_type: None,
             partition_by: None,
+            partition_keys: Vec::new(),
             partition_bound: None,
             partition_constraint: None,
             is_fk_dependency: false,
             is_populated: None,
+            view_updatability: ViewUpdatability::Unknown,
             tablespace: None,
             access_method: None,
+            foreign_server: None,
             cluster_index: None,
             row_security: None,
             force_row_security: None,
             replica_identity: None,
             table_options: Default::default(),
             of_type: None,
+            columns_complete: true,
+            has_toast_table: None,
+            migration_added_columns: HashSet::new(),
+            on_delete_cascade_fks: HashSet::new(),
+            on_update_cascade_fks: HashSet::new(),
+            policy_commands: HashMap::new(),
+            policy_permissive: HashMap::new(),
+            policy_columns: HashMap::new(),
+            column_stats: BTreeMap::new(),
+            policy_clause_columns: HashMap::new(),
         }
     }
 }
@@ -615,6 +793,7 @@ impl RelationState {
         }
     }
 
+    /// Constructs a new [`RelationState`] with default table options, empty policy/rule/statistics maps, and default owner privileges.
     pub(crate) fn new(
         id: ObjectId,
         owner: ObjectId,
@@ -647,21 +826,35 @@ impl RelationState {
             privileges: PrivilegeMatrix::default(),
             partition_type: None,
             partition_by: None,
+            partition_keys: Vec::new(),
             partition_bound: None,
             partition_constraint: None,
             is_fk_dependency: false,
             is_populated: None,
+            view_updatability: ViewUpdatability::Unknown,
             tablespace: None,
             access_method: None,
+            foreign_server: None,
             cluster_index: None,
             row_security: None,
             force_row_security: None,
             replica_identity: None,
             table_options: Default::default(),
             of_type: None,
+            columns_complete: true,
+            has_toast_table: None,
+            migration_added_columns: HashSet::new(),
+            on_delete_cascade_fks: HashSet::new(),
+            on_update_cascade_fks: HashSet::new(),
+            policy_commands: HashMap::new(),
+            policy_permissive: HashMap::new(),
+            policy_columns: HashMap::new(),
+            column_stats: BTreeMap::new(),
+            policy_clause_columns: HashMap::new(),
         }
     }
 
+    #[cfg(any(feature = "sync", test))]
     pub(crate) fn mark_fk_dependency(&mut self) {
         self.is_fk_dependency = true;
     }
@@ -676,6 +869,7 @@ impl RelationState {
         }
     }
 
+    /// Apply a column change and keep derived metadata in sync.
     pub(crate) fn apply_column_action(&mut self, action: &ColumnAction) {
         match action {
             ColumnAction::Add {
@@ -685,6 +879,8 @@ impl RelationState {
                 default,
             } => {
                 if !self.columns.iter().any(|c| c.name == *name) {
+                    // Serial is stored as its concrete integer type plus a
+                    // nextval default, so model that shape directly.
                     let serial_type = data_type
                         .as_deref()
                         .map(str::trim)
@@ -712,6 +908,7 @@ impl RelationState {
                         !(*not_null || is_serial),
                         normalized_default,
                     ));
+                    self.migration_added_columns.insert(name.clone());
                     self.column_inheritance.insert(
                         name.clone(),
                         ColumnInheritance {
@@ -723,21 +920,36 @@ impl RelationState {
             }
             ColumnAction::Drop { name } => {
                 self.columns.retain(|c| c.name != *name);
+                self.migration_added_columns.remove(name);
                 self.column_inheritance.remove(name);
                 self.identity_columns.remove(name);
                 self.generated_columns.remove(name);
+                self.column_stats.remove(name);
             }
             ColumnAction::Rename { from, to } => {
+                // Renaming also rewrites every stored expression and derived
+                // map that names the column.
                 if let Some(pos) = self.columns.iter().position(|c| c.name == *from)
                     && !self.columns.iter().any(|c| c.name == *to)
                 {
                     self.columns[pos].name = to.clone();
+                    if self.migration_added_columns.remove(from) {
+                        self.migration_added_columns.insert(to.clone());
+                    }
                     if let Some(provenance) = self.column_inheritance.remove(from) {
                         self.column_inheritance.insert(to.clone(), provenance);
                     }
                     self.partition_by = self.partition_by.as_deref().and_then(|source| {
                         crate::_internal::analysis::expr_visitor::ExprVisitor::rename_partition_key_source(source, &self.id.name, from, to)
                     });
+                    for (resolved, raw) in &mut self.partition_keys {
+                        if resolved == from {
+                            *resolved = to.clone();
+                            if raw == from {
+                                *raw = to.clone();
+                            }
+                        }
+                    }
                     self.partition_constraint = self.partition_constraint.as_deref().and_then(|source| {
                         crate::_internal::analysis::expr_visitor::ExprVisitor::rename_column_source(source, &self.id.name, from, to)
                     });
@@ -746,6 +958,9 @@ impl RelationState {
                     }
                     if let Some(generated) = self.generated_columns.remove(from) {
                         self.generated_columns.insert(to.clone(), generated);
+                    }
+                    if let Some(stats) = self.column_stats.remove(from) {
+                        self.column_stats.insert(to.clone(), stats);
                     }
                     for generated in self.generated_columns.values_mut() {
                         generated.expression = generated.expression.as_deref().and_then(|source| {
@@ -770,6 +985,19 @@ impl RelationState {
                                 )
                             });
                     }
+                    for cols in self.policy_columns.values_mut() {
+                        if cols.remove(from) {
+                            cols.insert(to.clone());
+                        }
+                    }
+                    for (using_cols, check_cols) in self.policy_clause_columns.values_mut() {
+                        if using_cols.remove(from) {
+                            using_cols.insert(to.clone());
+                        }
+                        if check_cols.remove(from) {
+                            check_cols.insert(to.clone());
+                        }
+                    }
                 }
             }
             ColumnAction::SetNotNull { name } => {
@@ -791,6 +1019,7 @@ impl RelationState {
                     col.type_id = None;
                     col.type_modifier = None;
                     col.avg_width = None;
+                    self.column_stats.remove(name);
                     // ALTER TYPE resets these to the destination type's defaults.
                     col.storage = None;
                     col.compression = None;

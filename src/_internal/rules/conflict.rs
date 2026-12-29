@@ -1,5 +1,7 @@
+//! Rule `state-conflict`: reports statements that PostgreSQL would reject with an execution error (duplicate object, missing dependency, invalid option, etc.).
+
 use crate::_internal::analysis::state::MutationResult;
-use crate::_internal::report::violations::{ObjectKind, OperationKind, Violation, ViolationTier};
+use crate::_internal::report::violations::{ObjectKind, Violation, ViolationTier};
 use crate::_internal::rules::{Rule, RuleContext};
 
 pub(crate) struct ConflictRule;
@@ -10,19 +12,7 @@ impl ConflictRule {
     const RECIPE: &'static str = "Correct the migration so this statement can execute against the schema state produced by earlier statements. Use an idempotency guard only when a no-op is intended.";
 
     fn extract_conflict_reason(result: &MutationResult) -> Option<&str> {
-        match result {
-            MutationResult::Conflict { reason } => Some(reason.as_str()),
-            _ => None,
-        }
-    }
-
-    fn is_dedicated_transaction_conflict(reason: &str) -> bool {
-        matches!(
-            reason,
-            "CREATE INDEX CONCURRENTLY cannot run inside a transaction"
-                | "DROP INDEX CONCURRENTLY cannot run inside a transaction"
-                | "REFRESH MATERIALIZED VIEW CONCURRENTLY cannot run inside a transaction"
-        )
+        result.conflict_reason()
     }
 }
 
@@ -39,21 +29,39 @@ impl Rule for ConflictRule {
         Self::RECIPE
     }
 
+    fn evaluates_when_unresolved(
+        &self,
+        _transition: &crate::_internal::rules::TransitionRecord<'_>,
+    ) -> bool {
+        true
+    }
+
+    fn is_relevant_to(&self, mutation: &crate::_internal::analysis::mutations::Mutation) -> bool {
+        use crate::_internal::analysis::mutations::Mutation;
+        !matches!(
+            mutation,
+            Mutation::NoStateChange { .. }
+                | Mutation::CheckTimeouts { .. }
+                | Mutation::SearchPath(_)
+                | Mutation::ResetSettings { .. }
+                | Mutation::Sleep { .. }
+        )
+    }
+
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
         match Self::extract_conflict_reason(context.result()) {
-            Some(reason) if Self::is_dedicated_transaction_conflict(reason) => Vec::new(),
+            Some(_reason) if context.result().is_concurrent_transaction_conflict() => Vec::new(),
             Some(reason) => vec![Violation {
                 source_range: None,
                 rule_id: Self::ID,
-                operation_kind: OperationKind::Conflict,
+
                 object_kind: ObjectKind::Unknown,
-                object_name: "<migration-state>".to_string(),
+                object_name: "migration state".to_string(),
                 tier: Self::DEFAULT_TIER,
                 reason: format!("Migration chain conflict: {}", reason),
                 recipe: Self::RECIPE,
                 dedup_key: None,
                 sql: None,
-                fk_dependency_related: false,
             }],
             None => Vec::new(),
         }
@@ -66,29 +74,17 @@ mod tests {
     use crate::_internal::analysis::mutations::Mutation;
     use crate::_internal::analysis::state::MutationResult;
     use crate::api::config::Config;
-    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn test_conflict_rule_emits_tier1_on_conflict() {
         let rule = ConflictRule;
-        let result = MutationResult::Conflict {
-            reason:
-                "column 'x' already added with type int, this file adds it again with type text"
-                    .to_string(),
-        };
+        let result = MutationResult::conflict(
+            "column 'x' already added with type int, this file adds it again with type text"
+                .to_string(),
+        );
         let mutation =
-            Mutation::Opaque(crate::_internal::analysis::mutations::OpaqueMutation::DynamicSql);
-        let pre_state = crate::_internal::analysis::state::PreState {
-            relations: HashMap::new(),
-            functions: HashMap::new(),
-            roles: HashMap::new(),
-            publications: HashMap::new(),
-            subscriptions: HashMap::new(),
-            sequences: HashMap::new(),
-            types: HashMap::new(),
-            indexes: Vec::new(),
-            baseline_foreign_keys: HashSet::new(),
-        };
+            Mutation::Opaque(crate::_internal::analysis::mutations::OpaqueMutation::DoBlock);
+        let pre_state = crate::_internal::analysis::state::PreState::default();
         let state = crate::_internal::analysis::state::AnalysisState::new(
             crate::_internal::db::cache::DbCache::new(),
         );
@@ -99,7 +95,7 @@ mod tests {
         assert_eq!(violations[0].rule_id, "chain-conflict");
         assert_eq!(violations[0].tier, ViolationTier::Tier1);
         assert_eq!(violations[0].object_kind, ObjectKind::Unknown);
-        assert_eq!(violations[0].object_name, "<migration-state>");
+        assert_eq!(violations[0].object_name, "migration state");
         assert!(violations[0].reason.contains("Migration chain conflict"));
         assert!(violations[0].recipe.contains("schema state"));
         assert!(!violations[0].recipe.contains("each column"));
@@ -110,18 +106,8 @@ mod tests {
         let rule = ConflictRule;
         let result = MutationResult::Applied;
         let mutation =
-            Mutation::Opaque(crate::_internal::analysis::mutations::OpaqueMutation::DynamicSql);
-        let pre_state = crate::_internal::analysis::state::PreState {
-            relations: HashMap::new(),
-            functions: HashMap::new(),
-            roles: HashMap::new(),
-            publications: HashMap::new(),
-            subscriptions: HashMap::new(),
-            sequences: HashMap::new(),
-            types: HashMap::new(),
-            indexes: Vec::new(),
-            baseline_foreign_keys: HashSet::new(),
-        };
+            Mutation::Opaque(crate::_internal::analysis::mutations::OpaqueMutation::DoBlock);
+        let pre_state = crate::_internal::analysis::state::PreState::default();
         let state = crate::_internal::analysis::state::AnalysisState::new(
             crate::_internal::db::cache::DbCache::new(),
         );

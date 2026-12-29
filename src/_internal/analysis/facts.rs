@@ -1,5 +1,12 @@
+//! Intermediate AST fact representations produced by [`crate::_internal::ast::visitor::AstVisitor`].
+//!
+//! Each SQL statement is first extracted into a syntax-level [`StatementFact`] before the
+//! [`crate::_internal::analysis::resolver::Resolver`] binds unqualified names against the active
+//! `search_path` and catalog state.
+
 use crate::_internal::analysis::expr_ir::ExprIr;
 use crate::_internal::ast::identifiers::{Ident, QualifiedName};
+use crate::_internal::model::index::{IndexOrder, IndexPredicate, WrittenName};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PersistenceFact {
@@ -43,7 +50,7 @@ pub(crate) enum ReplicaIdentityFact {
     UsingIndex(QualifiedName),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PolicyCommand {
     All,
     Select,
@@ -52,9 +59,24 @@ pub(crate) enum PolicyCommand {
     Delete,
 }
 
+impl PolicyCommand {
+    #[cfg(feature = "sync")]
+    pub(crate) fn from_pg_code(code: char) -> Option<Self> {
+        match code {
+            '*' => Some(Self::All),
+            'r' => Some(Self::Select),
+            'a' => Some(Self::Insert),
+            'w' => Some(Self::Update),
+            'd' => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SearchPathTarget {
     Default,
+    Current,
     Schemas(Vec<String>),
 }
 
@@ -62,6 +84,8 @@ pub(crate) enum SearchPathTarget {
 pub(crate) enum TimeoutSetting {
     Lock,
     Statement,
+    CheckFunctionBodies,
+    TimeZone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +102,8 @@ pub(crate) enum ResetSettingTarget {
     SearchPath,
     LockTimeout,
     StatementTimeout,
+    CheckFunctionBodies,
+    TimeZone,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,19 +111,49 @@ pub(crate) enum TypeCreationKind {
     Enum {
         variants: Vec<String>,
     },
-    #[expect(dead_code, reason = "reserved for typed Squawk range support")]
-    Range,
+    Range {
+        subtype: Option<String>,
+        multirange_type_name: Option<QualifiedName>,
+        collation: Option<String>,
+        opclass: Option<String>,
+        canonical: Option<String>,
+        subtype_diff: Option<String>,
+    },
     Composite {
         fields: Vec<CompositeFieldFact>,
     },
-    #[expect(dead_code, reason = "reserved for typed Squawk base-type support")]
-    Base,
+    Base {
+        options: crate::_internal::model::types::BaseTypeOptions,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompositeFieldFact {
     pub name: String,
     pub data_type: String,
+    #[serde(default)]
+    pub collation: Option<String>,
+}
+
+/// A routine a view calls.
+///
+/// `argument_types` is populated only when every argument is a plain column
+/// reference of the view's source, which is the one case where the signature
+/// can be stated exactly.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RoutineReferenceFact {
+    pub name: QualifiedName,
+    pub argument_types: Option<Vec<String>>,
+    pub aggregate_only_clause: Option<AggregateOnlyClauseFact>,
+}
+
+/// The types a view body casts to.
+///
+/// A view that merely selects a column of a type does not depend on that type:
+/// PostgreSQL records the dependency from the cast, not the output column.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CastTypeReferenceFact {
+    pub name: QualifiedName,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,12 +167,10 @@ pub(crate) enum AlterViewAction {
     SetSchema {
         new_schema: String,
     },
-    #[expect(dead_code, reason = "reserved for typed Squawk view-default support")]
     SetDefault {
         column: String,
         default: Option<ExprIr>,
     },
-    #[expect(dead_code, reason = "reserved for typed Squawk view-default support")]
     DropDefault {
         column: String,
     },
@@ -124,14 +178,30 @@ pub(crate) enum AlterViewAction {
         from: Ident,
         to: Ident,
     },
-    #[expect(dead_code, reason = "reserved for typed Squawk view-option support")]
     SetOptions {
-        options: Vec<String>,
+        options: Vec<AttributeFact>,
     },
-    #[expect(dead_code, reason = "reserved for typed Squawk view-option support")]
     ResetOptions {
-        options: Vec<String>,
+        options: Vec<AttributeFact>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AlterMaterializedViewActionFact {
+    RenameTo { new_name: Ident },
+    SetSchema { new_schema: String },
+    RenameColumn { from: Ident, to: Ident },
+    SetTablespace { new_tablespace: Ident },
+    SetAccessMethod { new_access_method: Ident },
+    DependsOnExtension { extension_name: Ident },
+    NoDependsOnExtension { extension_name: Ident },
+    SetOptions { options: Vec<AttributeFact> },
+    ResetOptions { options: Vec<AttributeFact> },
+    ClusterOn { index_name: Ident },
+    SetWithoutCluster,
+    SetStorage { column: String, storage: String },
+    SetCompression { column: String, compression: String },
+    OwnerTo { new_owner: RoleFact },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +210,7 @@ pub(crate) enum AlterSchemaActionFact {
     OwnerTo { new_owner: RoleFact },
 }
 
+/// What a parsed statement means, before names are resolved against the schema.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StatementFact {
     CreateSchema {
@@ -160,12 +231,18 @@ pub(crate) enum StatementFact {
         name: QualifiedName,
         if_not_exists: bool,
         as_select: bool,
+        with_no_data: bool,
         persistence: PersistenceFact,
         on_commit: Option<OnCommitFact>,
         columns: Vec<ColumnFact>,
         foreign_keys: Vec<FkFact>,
         table_constraints: Vec<TableConstraintFact>,
         partition_by: Option<String>,
+        /// Column keys extracted directly from the `PARTITION BY` node at
+        /// visitor time — `(resolved_name, raw_spelling)` per key column.
+        /// Empty when the key uses unsupported expressions (collation,
+        /// op-class, expression keys) or when there is no partition clause.
+        partition_keys: Vec<(String, String)>,
         partition_strategy: Option<String>,
         partition_of: Option<QualifiedName>,
         partition_bound: Option<String>,
@@ -175,61 +252,131 @@ pub(crate) enum StatementFact {
         select_source: Option<QualifiedName>,
         select_outputs: Vec<SelectOutputFact>,
         select_projection_complete: bool,
+        access_method: Option<String>,
+        tablespace: Option<String>,
+        options: Vec<AttributeFact>,
     },
     CreateView {
         name: QualifiedName,
         or_replace: bool,
         depends_on: Vec<QualifiedName>,
+        /// An explicit `v (a, b)` column list, which renames the outputs.
+        column_list: Vec<String>,
+        /// `WITH (...)` options plus a `WITH [LOCAL] CHECK OPTION` clause,
+        /// which PostgreSQL folds into a `check_option` option.
+        options: Vec<AttributeFact>,
+        /// Whether the query is automatically updatable, reading every
+        /// unqualified aggregate-named call as its built-in aggregate.
+        updatability: ViewUpdatabilityFact,
+        /// The same verdict when none of those calls is an aggregate.
+        updatability_without_aggregates: ViewUpdatabilityFact,
+        /// The unqualified aggregate-named calls the resolver must place
+        /// against the routine search path to choose between the two verdicts.
+        aggregate_candidates: Vec<AggregateCandidateFact>,
+        select_outputs: Vec<SelectOutputFact>,
+        select_projection_complete: bool,
+        select_source: Option<QualifiedName>,
+        /// The base relation's alias, or its name when no alias is written.
+        select_source_name: Option<String>,
+        routines: Vec<RoutineReferenceFact>,
+        cast_types: Vec<CastTypeReferenceFact>,
+        column_dependencies: Vec<RoutineRelationReferenceFact>,
     },
     AlterView {
         name: QualifiedName,
         action: AlterViewAction,
+        if_exists: bool,
     },
     CreateMaterializedView {
         name: QualifiedName,
         depends_on: Vec<QualifiedName>,
+        if_not_exists: bool,
+        with_no_data: bool,
+        /// An explicit `mv (a, b)` column list, which renames the outputs.
+        column_list: Vec<String>,
+        access_method: Option<String>,
+        tablespace: Option<String>,
+        options: Vec<AttributeFact>,
+        select_outputs: Vec<SelectOutputFact>,
+        select_projection_complete: bool,
+        select_source: Option<QualifiedName>,
+        routines: Vec<RoutineReferenceFact>,
+        cast_types: Vec<CastTypeReferenceFact>,
+        column_dependencies: Vec<RoutineRelationReferenceFact>,
     },
     AlterMaterializedView {
         name: QualifiedName,
-        new_name: Option<Ident>,
+        actions: Vec<AlterMaterializedViewActionFact>,
+        if_exists: bool,
     },
     RefreshMaterializedView {
         name: QualifiedName,
         concurrently: bool,
+        with_no_data: bool,
     },
     CreateIndex {
         name: QualifiedName,
         relation: QualifiedName,
         if_not_exists: bool,
         concurrently: bool,
+        only: bool,
         using_method: Option<String>,
-        has_predicate: bool,
+        predicate: IndexPredicate,
         unique: bool,
+        nulls_not_distinct: bool,
         key_columns: Vec<String>,
+        /// Aligned with key positions; `Some` is the parsed expression for an
+        /// expression key and `None` for a plain column.
+        key_expressions: Vec<Option<ExprIr>>,
+        /// True when any index key is an unparenthesized constant literal (rejected by PostgreSQL).
+        has_bare_literal_key: bool,
+        /// Aligned with key positions.
+        key_orders: Vec<IndexOrder>,
+        /// Aligned with key positions; `None` means the type's default.
+        key_opclasses: Vec<Option<WrittenName>>,
+        /// Aligned with key positions; `None` means the derived collation.
+        key_collations: Vec<Option<WrittenName>>,
         included_columns: Vec<String>,
-        has_expression_keys: bool,
-        has_default_sort_order: bool,
-        has_default_opclasses: bool,
-        has_default_collations: bool,
+        tablespace: Option<String>,
+        options: Vec<AttributeFact>,
     },
     CreatePolicy {
         name: String,
         table: QualifiedName,
         permissive: bool,
         command: PolicyCommand,
+        roles: Vec<RoleFact>,
+        using_columns: Option<Vec<String>>,
+        check_columns: Option<Vec<String>>,
+        using_always_true: bool,
+        check_always_true: bool,
         /// False when roles or policy expressions are present but not modeled.
         semantics_complete: bool,
     },
+    AlterPolicy(AlterPolicyFact),
     DropPolicy {
         name: String,
         table: QualifiedName,
         if_exists: bool,
+        cascade: bool,
     },
+    CreateRule(CreateRuleFact),
+    AlterRule(AlterRuleFact),
+    DropRule(DropRuleFact),
     CreateTrigger {
         name: String,
         table: QualifiedName,
         function: Option<QualifiedName>,
         row_level: bool,
+        is_constraint: bool,
+        timing_event_mask: u8,
+        or_replace: bool,
+        update_of_columns: Vec<String>,
+        when_columns: Vec<String>,
+        when_uses_old: bool,
+        when_uses_new: bool,
+        has_old_table: bool,
+        has_new_table: bool,
     },
     DropTrigger {
         name: String,
@@ -239,23 +386,29 @@ pub(crate) enum StatementFact {
     AlterTrigger {
         name: String,
         table: QualifiedName,
-        new_name: String,
+        action: AlterTriggerActionFact,
     },
     AlterTable {
         name: QualifiedName,
         only: bool,
+        if_exists: bool,
         actions: Vec<AlterTableActionFact>,
     },
     AlterIndex {
         name: QualifiedName,
+        if_exists: bool,
         actions: Vec<AlterIndexActionFact>,
+    },
+    AlterIndexAllInTablespace {
+        source_tablespace: Ident,
+        target_tablespace: Ident,
     },
     CreateType(CreateTypeFact),
     AlterType(AlterTypeFact),
-    CreateDomain {
-        name: QualifiedName,
-        base_type: String,
-    },
+    CreateExtension(CreateExtensionFact),
+    AlterExtension(AlterExtensionFact),
+    DropExtension(DropExtensionFact),
+    CreateDomain(CreateDomainFact),
     AlterDomain {
         name: QualifiedName,
         action: Option<AlterDomainActionFact>,
@@ -280,7 +433,10 @@ pub(crate) enum StatementFact {
     AlterSequence {
         name: QualifiedName,
         if_exists: bool,
-        action: AlterSequenceActionFact,
+        /// Every option the statement carries, in written order.
+        options: Vec<SequenceOptionFact>,
+        /// At most one statement form beyond the options.
+        action: Option<AlterSequenceActionFact>,
     },
     DropSequence {
         names: Vec<QualifiedName>,
@@ -330,7 +486,9 @@ pub(crate) enum StatementFact {
     ResetSettings {
         target: ResetSettingTarget,
     },
-    BeginTransaction,
+    BeginTransaction {
+        read_only: bool,
+    },
     CommitTransaction,
     CommitAndChain,
     RollbackTransaction,
@@ -347,16 +505,53 @@ pub(crate) enum StatementFact {
     PrepareTransaction {
         name: String,
     },
-    SetTransaction,
+    SetTransaction {
+        read_only: Option<bool>,
+    },
+    Discard {
+        all: bool,
+    },
     SetConstraints,
     OpaqueBlock,
+    Sleep {
+        function: String,
+    },
     Execute,
     /// Parsed SQL that changes PostgreSQL metadata but no schema state modeled
     /// by safe-migrate, such as `COMMENT ON`.
+    CommentOnRelation {
+        target: QualifiedName,
+    },
+    CommentOnColumn {
+        relation: QualifiedName,
+        column: String,
+    },
+    CommentOnSchema {
+        schema: String,
+    },
+    CommentOnType {
+        ty: String,
+    },
+    CommentOnConstraint {
+        table: Option<QualifiedName>,
+        domain: Option<String>,
+        constraint: String,
+    },
+    CommentOnFunction {
+        name: QualifiedName,
+        arg_types: Option<Vec<String>>,
+    },
     SchemaNeutralNoop,
+    Reindex {
+        target_kind: ReindexTargetKindFact,
+        target_name: Option<QualifiedName>,
+        concurrently: bool,
+    },
     Vacuum {
-        relation: Option<QualifiedName>,
+        relations: Vec<QualifiedName>,
         is_full: bool,
+        only_database_stats: bool,
+        invalid_option: Option<String>,
     },
     CreateFunction(CreateFunctionFact),
     AlterFunction(AlterFunctionFact),
@@ -367,6 +562,14 @@ pub(crate) enum StatementFact {
     CreateAggregate(CreateAggregateFact),
     AlterAggregate(AlterAggregateFact),
     DropAggregate(DropAggregateFact),
+    AlterRoutine(AlterRoutineFact),
+    DropRoutine(DropRoutineFact),
+    CreateCast(CreateCastFact),
+    DropCast(DropCastFact),
+    CreateStatistics(CreateStatisticsFact),
+    AlterStatistics(AlterStatisticsFact),
+    DropStatistics(DropStatisticsFact),
+    Analyze(AnalyzeFact),
     CreatePublication(CreatePublicationFact),
     AlterPublication(AlterPublicationFact),
     DropPublication(DropPublicationFact),
@@ -392,6 +595,61 @@ pub(crate) enum StatementFact {
         local: bool,
         is_session_auth: bool,
     },
+    AlterDefaultPrivileges(AlterDefaultPrivilegesFact),
+    ReassignOwned(ReassignOwnedFact),
+    DropOwned(DropOwnedFact),
+    CreateAccessMethod(CreateAccessMethodFact),
+    DropAccessMethod(DropAccessMethodFact),
+    CreateTablespace(CreateTablespaceFact),
+    AlterTablespace(AlterTablespaceFact),
+    DropTablespace(DropTablespaceFact),
+    Cluster(ClusterFact),
+    CreateEventTrigger(CreateEventTriggerFact),
+    AlterEventTrigger(AlterEventTriggerFact),
+    DropEventTrigger(DropEventTriggerFact),
+    AlterSystem(AlterSystemFact),
+    Copy(CopyFact),
+    Call(CallFact),
+    Explain(ExplainFact),
+    Prepare(PrepareFact),
+    Deallocate(DeallocateFact),
+    Dml(DmlFact),
+    CreateForeignDataWrapper(CreateForeignDataWrapperFact),
+    AlterForeignDataWrapper(AlterForeignDataWrapperFact),
+    DropForeignDataWrapper(DropForeignDataWrapperFact),
+    CreateServer(CreateServerFact),
+    AlterServer(AlterServerFact),
+    DropServer(DropServerFact),
+    CreateUserMapping(CreateUserMappingFact),
+    AlterUserMapping(AlterUserMappingFact),
+    DropUserMapping(DropUserMappingFact),
+    CreateForeignTable(CreateForeignTableFact),
+    AlterForeignTable(AlterForeignTableFact),
+    DropForeignTable(DropForeignTableFact),
+    ImportForeignSchema(ImportForeignSchemaFact),
+    CreateLanguage(CreateLanguageFact),
+    AlterLanguage(AlterLanguageFact),
+    DropLanguage(DropLanguageFact),
+    CreateTransform(CreateTransformFact),
+    DropTransform(DropTransformFact),
+    CreateOperator(CreateOperatorFact),
+    AlterOperator(AlterOperatorFact),
+    DropOperator(DropOperatorFact),
+    CreateOperatorClass(CreateOperatorClassFact),
+    AlterOperatorClass(AlterOperatorClassFact),
+    DropOperatorClass(DropOperatorClassFact),
+    CreateOperatorFamily(CreateOperatorFamilyFact),
+    AlterOperatorFamily(AlterOperatorFamilyFact),
+    DropOperatorFamily(DropOperatorFamilyFact),
+    CreateCollation(CreateCollationFact),
+    AlterCollation(AlterCollationFact),
+    DropCollation(DropCollationFact),
+    CreateConversion(CreateConversionFact),
+    AlterConversion(AlterConversionFact),
+    DropConversion(DropConversionFact),
+    CreateTextSearch(CreateTextSearchFact),
+    AlterTextSearch(AlterTextSearchFact),
+    DropTextSearch(DropTextSearchFact),
 }
 
 /// A relation target whose `ONLY` modifier materially changes inheritance and
@@ -422,6 +680,47 @@ pub(crate) enum LockModeFact {
     AccessExclusive,
 }
 
+impl LockModeFact {
+    pub(crate) const fn sql_name(self) -> &'static str {
+        match self {
+            Self::AccessShare => "ACCESS SHARE",
+            Self::RowShare => "ROW SHARE",
+            Self::RowExclusive => "ROW EXCLUSIVE",
+            Self::ShareUpdateExclusive => "SHARE UPDATE EXCLUSIVE",
+            Self::Share => "SHARE",
+            Self::ShareRowExclusive => "SHARE ROW EXCLUSIVE",
+            Self::Exclusive => "EXCLUSIVE",
+            Self::AccessExclusive => "ACCESS EXCLUSIVE",
+        }
+    }
+
+    /// Plain `SELECT` needs ACCESS SHARE; only ACCESS EXCLUSIVE conflicts.
+    pub(crate) const fn blocks_reads(self) -> bool {
+        matches!(self, Self::AccessExclusive)
+    }
+
+    pub(crate) const fn severity_rank(self) -> u8 {
+        match self {
+            Self::AccessShare => 1,
+            Self::RowShare => 2,
+            Self::RowExclusive => 3,
+            Self::ShareUpdateExclusive => 4,
+            Self::Share => 5,
+            Self::ShareRowExclusive => 6,
+            Self::Exclusive => 7,
+            Self::AccessExclusive => 8,
+        }
+    }
+
+    /// Ordinary DML needs ROW EXCLUSIVE; SHARE and stronger conflict with it.
+    pub(crate) const fn blocks_writes(self) -> bool {
+        matches!(
+            self,
+            Self::Share | Self::ShareRowExclusive | Self::Exclusive | Self::AccessExclusive
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RuleEnableModeFact {
     Origin,
@@ -430,18 +729,94 @@ pub(crate) enum RuleEnableModeFact {
     Always,
 }
 
+/// One `ALTER SEQUENCE` option.
+///
+/// PostgreSQL collects every option of the statement into one bag, rejects a
+/// repeated option, and cross-checks the merged result, so the options are not
+/// independent clauses.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SequenceOptionFact {
+    As(String),
+    Cache(i64),
+    Cycle(bool),
+    Increment(i64),
+    Logged(bool),
+    /// `None` is `NO MAXVALUE`.
+    MaxValue(Option<i64>),
+    /// `None` is `NO MINVALUE`.
+    MinValue(Option<i64>),
+    OwnedBy(Option<(QualifiedName, String)>),
+    SequenceName(String),
+    Start(i64),
+    /// `None` is `RESTART` with no value, which resumes at the start value.
+    Restart(Option<i64>),
+}
+
+/// The single statement form `ALTER SEQUENCE` takes alongside its options.
+///
+/// PostgreSQL parses ownership, rename, and schema changes as their own
+/// statement kinds rather than as sequence options, so a statement carrying
+/// more than one of them is not a form the server accepts.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AlterSequenceActionFact {
-    OwnedBy(Option<(QualifiedName, String)>),
     OwnerTo(RoleFact),
     RenameTo(Ident),
     SetSchema(String),
-    Other,
+}
+
+// SET STATISTICS accepts an integer (-1..10000) or DEFAULT.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StatisticsTarget {
+    Default,
+    Value(i32),
+}
+
+/// The index column `ALTER INDEX ... ALTER [COLUMN] c SET STATISTICS` names.
+/// PostgreSQL accepts either a column name or a 1-based column number.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum IndexStatisticsColumn {
+    Name(String),
+    Number(i32),
+}
+
+impl std::fmt::Display for IndexStatisticsColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(name) => write!(f, "{name}"),
+            Self::Number(number) => write!(f, "{number}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AlterIndexActionFact {
-    RenameTo { new_name: Ident },
+    RenameTo {
+        new_name: Ident,
+    },
+    SetTablespace {
+        new_tablespace: Ident,
+    },
+    AttachPartition {
+        partition_name: QualifiedName,
+    },
+    DependsOnExtension {
+        extension_name: Ident,
+    },
+    NoDependsOnExtension {
+        extension_name: Ident,
+    },
+    SetStatistics {
+        /// The index column the target applies to. PostgreSQL requires one:
+        /// the bare `SET STATISTICS` form is a syntax error.
+        column: IndexStatisticsColumn,
+        target: StatisticsTarget,
+    },
+    SetOptions {
+        options: Vec<AttributeFact>,
+    },
+    ResetOptions {
+        options: Vec<AttributeFact>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -456,6 +831,7 @@ pub(crate) struct AlterTypeFact {
     pub actions: Vec<AlterTypeActionFact>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AlterTypeActionFact {
     RenameTo {
@@ -464,421 +840,137 @@ pub(crate) enum AlterTypeActionFact {
     SetSchema {
         new_schema: String,
     },
+    OwnerTo {
+        new_owner: RoleFact,
+    },
     AddValue {
         new_value: String,
         neighbor: Option<String>,
         before: bool,
+        if_not_exists: bool,
     },
     RenameValue {
         old_value: String,
         new_value: String,
     },
+    AddAttribute {
+        name: Ident,
+        data_type: String,
+        collation: Option<String>,
+        cascade: bool,
+    },
+    DropAttribute {
+        name: Ident,
+        if_exists: bool,
+        cascade: bool,
+    },
+    AlterAttributeType {
+        name: Ident,
+        data_type: String,
+        collation: Option<String>,
+        cascade: bool,
+    },
+    RenameAttribute {
+        old_name: Ident,
+        new_name: Ident,
+        cascade: bool,
+    },
+    SetOptions {
+        options: crate::_internal::model::types::BaseTypeOptions,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
-pub(crate) enum RoleFact {
-    #[default]
-    Unknown,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreateExtensionFact {
+    pub name: String,
+    pub if_not_exists: bool,
+    pub schema: Option<String>,
+    pub version: Option<String>,
+    pub cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AlterExtensionFact {
+    pub name: String,
+    pub action: AlterExtensionActionFact,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AlterExtensionActionFact {
+    Add(ExtensionMemberFact),
+    Drop(ExtensionMemberFact),
+    Update { version: Option<String> },
+    SetSchema { new_schema: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DropExtensionFact {
+    pub names: Vec<String>,
+    pub if_exists: bool,
+    pub cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ExtensionMemberFact {
     Named {
-        name: String,
-        via_legacy_group_syntax: bool,
-    },
-    CurrentUser,
-    CurrentRole,
-    SessionUser,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CreateRoleFact {
-    pub name: String,
-    pub inherits: bool,
-    pub can_login: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AlterRoleFact {
-    pub name: RoleFact,
-    pub inherits: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DropRoleFact {
-    pub names: Vec<String>,
-    pub if_exists: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CreateFunctionFact {
-    pub name: QualifiedName,
-    pub or_replace: bool,
-    pub params: Vec<ParamFact>,
-    pub return_type: Option<RetTypeFact>,
-    pub options: Vec<FuncOptionFact>,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ParamFact {
-    pub mode: ParamModeFact,
-    pub name: Option<String>,
-    pub ty: String,
-    pub default: Option<ExprIr>,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ParamModeFact {
-    In,
-    Out,
-    InOut,
-    Variadic,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum RetTypeFact {
-    Table(Vec<ColumnFact>),
-    Scalar(String),
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum FuncOptionFact {
-    Language(String),
-    Volatility(VolatilityKind),
-    Security(SecurityKind),
-    Strict(StrictKind),
-    Leakproof(bool),
-    Parallel(String),
-    Cost,
-    Rows,
-    Reset(String),
-    As {
-        definition: Option<String>,
-        obj_file: Option<String>,
-        link_symbol: Option<String>,
-    },
-    Transform,
-    Window,
-    Support,
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum VolatilityKind {
-    Immutable,
-    Stable,
-    Volatile,
-}
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum SecurityKind {
-    Invoker,
-    Definer,
-}
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum StrictKind {
-    Strict,
-    CalledOnNull,
-    ReturnsNullOnNull,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AlterFunctionFact {
-    pub name: QualifiedName,
-    pub params: Vec<String>,
-    pub action: AlterFunctionAction,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AlterFunctionAction {
-    Rename { from: String, to: String },
-    OwnerChange(RoleFact),
-    SchemaChange { new_schema: String },
-    DependsOnExtension { extension: String },
-    NoDependsOnExtension { extension: String },
-    OptionsChange(Vec<FuncOptionFact>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DropFunctionFact {
-    pub signatures: Vec<FunctionSigFact>,
-    pub if_exists: bool,
-    pub cascade: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FunctionSigFact {
-    pub name: QualifiedName,
-    pub params: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CreateProcedureFact {
-    pub name: QualifiedName,
-    pub or_replace: bool,
-    pub params: Vec<ParamFact>,
-    pub options: Vec<FuncOptionFact>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AlterProcedureFact {
-    pub name: QualifiedName,
-    pub params: Vec<String>,
-    pub action: AlterFunctionAction,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DropProcedureFact {
-    pub signatures: Vec<FunctionSigFact>,
-    pub if_exists: bool,
-    pub cascade: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CreateAggregateFact {
-    pub name: QualifiedName,
-    pub or_replace: bool,
-    pub params: Vec<ParamFact>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AlterAggregateFact {
-    pub name: QualifiedName,
-    pub params: Vec<String>,
-    pub action: AlterFunctionAction,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DropAggregateFact {
-    pub signatures: Vec<FunctionSigFact>,
-    pub if_exists: bool,
-    pub cascade: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CreatePublicationFact {
-    pub name: String,
-    pub scope: PublicationScope,
-    pub params: Vec<AttributeFact>,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum PublicationScope {
-    AllTables { except: Vec<String> },
-    Explicit(Vec<PublicationObjectFact>),
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum PublicationObjectFact {
-    Table {
+        kind: crate::_internal::model::extension::ExtensionMemberKind,
         name: QualifiedName,
-        only: bool,
-        include_partitions: bool,
-        columns: Option<Vec<String>>,
-        row_filter: Option<PublicationRowFilter>,
     },
-    SchemaTables {
-        schema: String,
-        row_filter: Option<PublicationRowFilter>,
+    Routine {
+        name: QualifiedName,
+        params: Vec<String>,
     },
-    CurrentSchemaShorthand,
-    Unknown,
+    Schema(String),
+    Unmodeled(String),
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum PublicationRowFilter {
-    Parsed(ExprIr),
-    CatalogSql(String),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AlterPublicationFact {
-    pub name: String,
-    pub action: AlterPublicationActionFact,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AlterPublicationActionFact {
-    AddObjects(Vec<PublicationObjectFact>),
-    SetObjects(PublicationScope),
-    DropObjects(Vec<PublicationObjectFact>),
-    SetOptions(Vec<AttributeFact>),
-    OwnerChange(RoleFact),
-    Rename { to: String },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DropPublicationFact {
-    pub names: Vec<String>,
-    pub if_exists: bool,
-    pub cascade: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CreateSubscriptionFact {
-    pub name: Option<String>,
-    pub connection: ConnectionTarget,
-    pub publications: Vec<String>,
-    pub params: Option<Vec<AttributeFact>>,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ConnectionTarget {
-    Literal(Option<String>),
-    Server(Option<String>),
-    /// A synchronized subscription exists, but its connection string is never
-    /// read from PostgreSQL or written to the cache.
-    Redacted,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AlterSubscriptionFact {
-    pub name: String,
-    pub action: AlterSubscriptionActionFact,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum SubscriptionPublicationMode {
-    Set,
-    Add,
-    Drop,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AlterSubscriptionActionFact {
-    SetConnection(ConnectionTarget),
-    Publications {
-        mode: SubscriptionPublicationMode,
-        publications: Vec<String>,
-        params: Vec<AttributeFact>,
-    },
-    RefreshPublication(Vec<AttributeFact>),
-    SetEnabled(bool),
-    SetOptions(Vec<AttributeFact>),
-    SetServer(Option<String>),
-    Skip(Vec<AttributeFact>),
-    OwnerChange(RoleFact),
-    Rename {
-        to: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DropSubscriptionFact {
-    pub name: String,
-    pub if_exists: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GrantFact {
-    pub privileges: PrivilegeSpec,
-    pub target: GrantTarget,
-    pub grantees: Vec<RoleFact>,
-    pub with_grant_option: bool,
-    pub role_options: Vec<RoleMembershipOptionFact>,
-    pub granted_by: Option<RoleFact>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RevokeFact {
-    pub grant_option_only: bool,
-    pub role_option: Option<RoleMembershipOptionFact>,
-    pub privileges: PrivilegeSpec,
-    pub target: GrantTarget,
-    pub revokees: Vec<RoleFact>,
-    pub granted_by: Option<RoleFact>,
-    pub cascade: bool,
-}
-
-/// Per-membership option supported by PostgreSQL 16+ role grants. The option
-/// name and value are kept typed at extraction time so state transitions never
-/// need to infer semantics from raw SQL text.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RoleMembershipOptionFact {
-    Admin(bool),
-    Inherit(bool),
-    Set(bool),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PrivilegeSpec {
-    All,
-    List(Vec<PrivilegeFact>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PrivilegeFact {
-    Select,
-    Insert,
-    Update,
-    Delete,
-    Truncate,
-    References,
-    Trigger,
-    Maintain,
-    Execute,
-    Create,
-    Temporary,
-    AlterSystem,
-    All,
-    Named(String),
-    RoleMembership(String),
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum GrantTarget {
-    Tables(Vec<QualifiedName>),
-    AllTablesInSchema(Vec<String>),
-    Roles(Vec<String>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CreateDatabaseFact {
-    pub name: String,
-    pub options: Vec<DatabaseOptionFact>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DatabaseOptionFact {
-    Owner(DatabaseOptionValue),
-    Template(DatabaseOptionValue),
-    Encoding(DatabaseOptionValue),
-    Tablespace(DatabaseOptionValue),
-    ConnectionLimit(DatabaseOptionValue),
-    Named(String, DatabaseOptionValue),
-    Unknown(DatabaseOptionValue),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DatabaseOptionValue {
-    Default,
-    Literal(Option<String>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AlterDatabaseFact {
-    pub name: QualifiedName,
-    pub action: AlterDatabaseAction,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AlterDatabaseAction {
-    Rename { to: String },
-    OwnerChange(RoleFact),
-    TablespaceChange { new_tablespace: String },
-    SetConfigParam { param: String },
-    ResetConfigParam { param: Option<String> },
-    RefreshCollationVersion,
-    OptionChanges(Vec<DatabaseOptionFact>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DropDatabaseFact {
-    pub name: QualifiedName,
-    pub if_exists: bool,
-}
+#[path = "facts/dml.rs"]
+mod dml;
+#[path = "facts/extensibility.rs"]
+mod extensibility;
+#[path = "facts/fdw.rs"]
+mod fdw;
+pub(crate) use extensibility::*;
+#[path = "facts/replication.rs"]
+mod replication;
+#[path = "facts/routines.rs"]
+mod routines;
+#[path = "facts/security.rs"]
+mod security;
+pub(crate) use dml::{
+    CallFact, CopyFact, DeallocateFact, DmlAssignmentFact, DmlConflictActionFact,
+    DmlConflictTargetFact, DmlFact, DmlInsertSourceFact, DmlKind, DmlMergeActionFact,
+    DmlOnConflictFact, DmlOverridingKind, DmlTargetColumnFact, DmlValueExprFact, ExplainFact,
+    PrepareFact,
+};
+pub(crate) use fdw::*;
+pub(crate) use replication::*;
+pub(crate) use routines::*;
+pub(crate) use security::*;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AttributeFact {
     pub name: String,
-    pub value: String,
+    /// The value as written and decoded, or `None` when the SQL wrote no value
+    /// at all (a bare option, which PostgreSQL reads as `true`). An explicitly
+    /// empty string is `Some("")`, kept apart from a missing value.
+    pub value: Option<String>,
+    /// The option's `namespace.name` namespace, when the SQL spelled one.
+    /// Only relation options accept a namespace (`toast.`); PostgreSQL keeps it
+    /// separate from the name, so the analyzer does too.
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+impl AttributeFact {
+    /// The key PostgreSQL stores the option under: `namespace.name` when
+    /// namespaced, otherwise the bare name.
+    pub(crate) fn key(&self) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}.{}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -902,6 +994,8 @@ pub(crate) struct IdentitySequenceOptionsFact {
     pub cycle: Option<bool>,
     pub persistence: Option<bool>,
     pub sequence_name: Option<QualifiedName>,
+    #[serde(default)]
+    pub duplicate_option: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -911,14 +1005,22 @@ pub(crate) struct ColumnFact {
     pub not_null: bool,
     pub is_primary_key: bool,
     pub primary_key_constraint_name: Option<String>,
+    pub primary_key_is_deferrable: bool,
     pub is_unique: bool,
     pub unique_constraint_name: Option<String>,
+    pub unique_is_deferrable: bool,
     pub default: Option<ExprIr>,
     pub generation: ColumnGeneration,
     pub identity_sequence: Option<IdentitySequenceOptionsFact>,
     pub generated_expr: Option<ExprIr>,
     #[serde(default)]
     pub generated_expr_sql: Option<String>,
+    #[serde(default)]
+    pub collation: Option<String>,
+    #[serde(default)]
+    pub conflicting_nullability: bool,
+    #[serde(default)]
+    pub unique_nulls_not_distinct: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -928,6 +1030,156 @@ pub(crate) enum SelectOutputFact {
         source_name: String,
         output_name: String,
     },
+    Typed {
+        output_name: String,
+        declared_type: Option<String>,
+    },
+}
+
+/// An argument of an unqualified aggregate-named call, typed as far as the
+/// visitor can see. `Unknown` matches any overload, like a bare literal.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AggregateArgumentFact {
+    /// A bare column reference on the view's source relation.
+    Column(String),
+    /// A field selection, keeping the base so the resolver can distinguish a
+    /// source-qualified column from a field of a composite column.
+    Field {
+        base: Box<AggregateArgumentFact>,
+        field: String,
+    },
+    Typed(String),
+    /// The written argument carries PostgreSQL's `VARIADIC` keyword, so it is
+    /// matched against the variadic parameter's array type, not its element.
+    Variadic(Box<AggregateArgumentFact>),
+    Unknown,
+}
+
+/// A clause PostgreSQL accepts only on an aggregate call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AggregateOnlyClauseFact {
+    Distinct,
+    Filter,
+    OrderBy,
+    WithinGroup,
+}
+
+impl AggregateOnlyClauseFact {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Distinct => "DISTINCT",
+            Self::Filter => "FILTER",
+            Self::OrderBy => "ORDER BY",
+            Self::WithinGroup => "WITHIN GROUP",
+        }
+    }
+}
+
+/// A column reference inside an aggregate argument, with its written
+/// qualifier when one was given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AggregateReferenceFact {
+    pub qualifier: Option<String>,
+    pub name: String,
+}
+
+/// One range-variable binding in a nested query's `FROM` clause.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AggregateBindingFact {
+    pub alias: String,
+    /// The relation named by the binding, or `None` for a subquery or table
+    /// function whose columns the visitor cannot see.
+    pub relation: Option<QualifiedName>,
+    pub column_aliases: Vec<String>,
+}
+
+impl AggregateBindingFact {
+    pub(crate) fn map_column(&self, col_name: &str) -> String {
+        if let Some(pos) = self.column_aliases.iter().position(|c| c == col_name) {
+            format!("\0@{pos}")
+        } else if !self.column_aliases.is_empty() {
+            format!("\0>{}:{}", self.column_aliases.len(), col_name)
+        } else {
+            col_name.to_string()
+        }
+    }
+}
+
+/// One query level between a nested call and the view's target list.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AggregateScopeFact {
+    pub bindings: Vec<AggregateBindingFact>,
+    /// A `FROM` item whose columns are unknown, so an unqualified reference
+    /// cannot be assumed local.
+    pub unknown: bool,
+}
+
+/// An unqualified call whose written name is a built-in aggregate. A
+/// same-named overload of matching argument types keeps it from being that
+/// aggregate, so the resolver places it against the routine search path.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AggregateCandidateFact {
+    pub name: String,
+    /// The call was written as `pg_catalog.name`, so no search-path routine
+    /// can take it back.
+    pub explicit: bool,
+    /// `count(*)`-style star form, which only an aggregate can accept.
+    pub star: bool,
+    /// A modifier PostgreSQL accepts only on an aggregate.
+    pub aggregate_only_clause: Option<AggregateOnlyClauseFact>,
+    pub arguments: Vec<AggregateArgumentFact>,
+    /// The `ORDER BY` inputs of a `WITHIN GROUP` call, which PostgreSQL matches
+    /// against the aggregate's ordered arguments.
+    pub within_group: Vec<AggregateArgumentFact>,
+    /// Whether the call sits inside a nested query. A top-level call is always
+    /// at the view's own query level.
+    pub nested: bool,
+    /// Column references in the call arguments, including references under
+    /// operators and casts.
+    pub references: Vec<AggregateReferenceFact>,
+    /// Query levels between a nested call and the view's target list, innermost
+    /// first.
+    pub scopes: Vec<AggregateScopeFact>,
+    /// An argument contains a subquery whose own scope the visitor does not
+    /// model.
+    pub contains_subquery: bool,
+}
+
+impl AggregateCandidateFact {
+    pub(crate) fn requires_aggregate(&self) -> bool {
+        self.star || self.aggregate_only_clause.is_some()
+    }
+
+    pub(crate) fn invalid_call_message(&self) -> String {
+        if self.star {
+            return format!(
+                "{}(*) specified, but {} is not an aggregate function",
+                self.name, self.name
+            );
+        }
+        match self.aggregate_only_clause {
+            Some(clause) => format!(
+                "{} specified, but {} is not an aggregate function",
+                clause.label(),
+                self.name
+            ),
+            None => format!("{} is not an aggregate function", self.name),
+        }
+    }
+}
+
+/// Whether PostgreSQL's `view_query_is_auto_updatable(query, true)` would
+/// accept a view query, which `check_option` requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewUpdatabilityFact {
+    /// Every syntactic check passed; the base relation's kind is still
+    /// verified against the catalogue before the option is accepted.
+    Updatable,
+    /// PostgreSQL refuses the option, with this reason as its hint.
+    NotUpdatable(crate::_internal::model::relation::ViewUpdatabilityReason),
+    /// A target expression the analyzer cannot classify as a scalar function
+    /// or an aggregate keeps the answer unknown rather than guessing.
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -936,6 +1188,11 @@ pub(crate) struct FkFact {
     pub references: QualifiedName,
     pub from_columns: Vec<String>,
     pub to_columns: Vec<String>,
+    pub on_delete_cascade: bool,
+    pub on_update_cascade: bool,
+    pub unsupported_period_action: Option<String>,
+    pub not_enforced: bool,
+    pub has_enforced_clause: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -943,10 +1200,15 @@ pub(crate) enum TableConstraintFact {
     PrimaryKey {
         constraint_name: Option<String>,
         columns: Vec<String>,
+        without_overlaps: bool,
+        is_deferrable: bool,
     },
     Unique {
         constraint_name: Option<String>,
         columns: Vec<String>,
+        without_overlaps: bool,
+        nulls_not_distinct: bool,
+        is_deferrable: bool,
     },
     Check {
         constraint_name: Option<String>,
@@ -954,6 +1216,14 @@ pub(crate) enum TableConstraintFact {
         definition: String,
         columns: Vec<String>,
         columns_complete: bool,
+        no_inherit: bool,
+        not_enforced: bool,
+        has_enforced_clause: bool,
+    },
+    NotNull {
+        constraint_name: Option<String>,
+        column: String,
+        no_inherit: bool,
     },
     Exclude {
         constraint_name: Option<String>,
@@ -963,18 +1233,72 @@ pub(crate) enum TableConstraintFact {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreateDomainFact {
+    pub name: QualifiedName,
+    pub base_type: String,
+    pub collation: Option<WrittenName>,
+    pub default: Option<DomainDefaultFact>,
+    pub constraints: Vec<DomainConstraintFact>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DomainDefaultFact {
+    pub expression: ExprIr,
+    pub text: String,
+    /// PostgreSQL folds a bare `NULL` (including casts of it) into "no
+    /// default", so the fact keeps that distinction out of the expression.
+    pub is_null: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DomainCheckFact {
+    pub name: Option<String>,
+    pub expression: ExprIr,
+    pub expression_text: String,
+    pub definition: String,
+    pub not_valid: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DomainConstraintFact {
+    Check(DomainCheckFact),
+    NotNull { name: Option<String> },
+    Null,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AlterDomainActionFact {
-    AddConstraint,
-    DropConstraint,
+    AddConstraint(DomainConstraintFact),
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
     DropDefault,
     DropNotNull,
-    OwnerChange,
-    RenameConstraint,
-    RenameTo,
-    SetDefault,
+    OwnerChange(RoleFact),
+    RenameConstraint {
+        old_name: String,
+        new_name: String,
+    },
+    RenameTo {
+        new_name: Ident,
+    },
+    SetDefault(DomainDefaultFact),
     SetNotNull,
-    SetSchema,
-    ValidateConstraint,
+    SetSchema {
+        new_schema: String,
+    },
+    ValidateConstraint {
+        name: String,
+    },
+}
+
+/// A single target partition specification in `ALTER TABLE ... SPLIT PARTITION ... INTO (...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitPartitionTargetFact {
+    pub name: QualifiedName,
+    pub bound: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -989,6 +1313,7 @@ pub(crate) enum AlterTableActionFact {
         identity_sequence: Option<Box<IdentitySequenceOptionsFact>>,
         generated_expr: Option<ExprIr>,
         generated_expr_sql: Option<String>,
+        inline_constraints: Vec<AlterTableActionFact>,
     },
     DropColumn {
         name: String,
@@ -1008,10 +1333,16 @@ pub(crate) enum AlterTableActionFact {
         from_columns: Vec<String>,
         to_columns: Vec<String>,
         not_valid: bool,
+        not_enforced: bool,
+        has_enforced_clause: bool,
+        on_delete_cascade: bool,
+        on_update_cascade: bool,
+        unsupported_period_action: Option<String>,
     },
     AlterConstraint {
         name: Option<String>,
         deferrable: bool,
+        enforced: Option<bool>,
     },
     RenameConstraint {
         old_name: String,
@@ -1028,16 +1359,26 @@ pub(crate) enum AlterTableActionFact {
         columns: Vec<String>,
         columns_complete: bool,
         not_valid: bool,
+        not_enforced: bool,
+        has_enforced_clause: bool,
+        has_subquery: bool,
+        is_deferrable: bool,
+        no_inherit: bool,
     },
     AddUniqueConstraint {
         constraint_name: Option<String>,
         columns: Vec<String>,
         using_index: Option<QualifiedName>,
+        nulls_not_distinct: bool,
+        without_overlaps: bool,
+        is_deferrable: bool,
     },
     AddPrimaryKeyConstraint {
         constraint_name: Option<String>,
         columns: Vec<String>,
         using_index: Option<QualifiedName>,
+        without_overlaps: bool,
+        is_deferrable: bool,
     },
     AddExcludeConstraint {
         constraint_name: Option<String>,
@@ -1047,6 +1388,12 @@ pub(crate) enum AlterTableActionFact {
     SetNotNull {
         column: String,
     },
+    AddNotNullConstraint {
+        constraint_name: Option<String>,
+        column: String,
+        not_valid: bool,
+        no_inherit: bool,
+    },
     DropNotNull {
         column: String,
     },
@@ -1054,10 +1401,25 @@ pub(crate) enum AlterTableActionFact {
         column: String,
         ty: String,
         has_using: bool,
+        using_is_identity_cast: bool,
+        has_collation: bool,
     },
     SetDefault {
         column: String,
         default: Option<ExprIr>,
+    },
+    AddIdentity {
+        column: String,
+        generation: ColumnGeneration,
+        identity_sequence: Box<IdentitySequenceOptionsFact>,
+    },
+    DropIdentity {
+        column: String,
+        if_exists: bool,
+    },
+    SetIdentityGeneration {
+        column: String,
+        generation: Option<ColumnGeneration>,
     },
     SetExpression {
         column: String,
@@ -1070,13 +1432,13 @@ pub(crate) enum AlterTableActionFact {
     },
     ResetOptions {
         column: String,
-        names: Vec<String>,
+        attributes: Vec<AttributeFact>,
     },
     SetTableOptions {
         attributes: Vec<AttributeFact>,
     },
     ResetTableOptions {
-        names: Vec<String>,
+        attributes: Vec<AttributeFact>,
     },
     Inherit {
         column: String,
@@ -1138,9 +1500,13 @@ pub(crate) enum AlterTableActionFact {
     },
     NotOf,
     MergePartitions {
-        parent: QualifiedName,
+        sources: Vec<QualifiedName>,
+        target: QualifiedName,
     },
-    SplitPartition,
+    SplitPartition {
+        source: QualifiedName,
+        targets: Vec<SplitPartitionTargetFact>,
+    },
     SetSchema {
         new_schema: String,
     },
@@ -1169,4 +1535,203 @@ pub(crate) enum AlterTableActionFact {
         rule_name: Option<String>,
         mode: RuleEnableModeFact,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum CastContextFact {
+    Explicit,
+    Assignment,
+    Implicit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CastMethodFact {
+    WithFunction {
+        sig: FunctionSigFact,
+        has_param_list: bool,
+    },
+    WithoutFunction,
+    WithInout,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreateCastFact {
+    pub source_type: String,
+    pub target_type: String,
+    pub method: CastMethodFact,
+    pub context: CastContextFact,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DropCastFact {
+    pub source_type: String,
+    pub target_type: String,
+    pub if_exists: bool,
+    pub cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreateStatisticsFact {
+    pub name: Option<QualifiedName>,
+    pub if_not_exists: bool,
+    pub kinds: Vec<String>,
+    pub columns: Vec<String>,
+    pub name_elements: Vec<String>,
+    pub expression_columns: Vec<String>,
+    pub expressions: Vec<String>,
+    pub expression_count: usize,
+    pub expressions_sql: Option<String>,
+    pub expression_routines: Vec<RoutineReferenceFact>,
+    pub expression_types: Vec<CastTypeReferenceFact>,
+    pub expression_result_types: Vec<CastTypeReferenceFact>,
+    pub table: QualifiedName,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AlterStatisticsActionFact {
+    RenameTo(String),
+    OwnerTo(RoleFact),
+    SetSchema(String),
+    SetStatistics(StatisticsTarget),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AlterStatisticsFact {
+    pub name: QualifiedName,
+    pub if_exists: bool,
+    pub action: AlterStatisticsActionFact,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DropStatisticsFact {
+    pub names: Vec<QualifiedName>,
+    pub if_exists: bool,
+    pub cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnalyzeTargetFact {
+    pub relation: QualifiedName,
+    pub columns: Vec<String>,
+    pub only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AnalyzeFact {
+    pub options: Vec<AttributeFact>,
+    pub targets: Vec<AnalyzeTargetFact>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ReindexTargetKindFact {
+    Database,
+    Schema,
+    System,
+    Table,
+    Index,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreateDatabaseFact {
+    pub name: String,
+    pub options: Vec<DatabaseOptionFact>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DatabaseOptionFact {
+    Owner(DatabaseOptionValue),
+    Template(DatabaseOptionValue),
+    Encoding(DatabaseOptionValue),
+    Tablespace(DatabaseOptionValue),
+    ConnectionLimit(DatabaseOptionValue),
+    Named(String, DatabaseOptionValue),
+    Unknown(DatabaseOptionValue),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DatabaseOptionValue {
+    Default,
+    Literal(Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AlterDatabaseFact {
+    pub name: QualifiedName,
+    pub action: AlterDatabaseAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AlterDatabaseAction {
+    Rename { to: String },
+    OwnerChange(RoleFact),
+    TablespaceChange { new_tablespace: String },
+    SetConfigParam { param: String },
+    ResetConfigParam { param: Option<String> },
+    RefreshCollationVersion,
+    OptionChanges(Vec<DatabaseOptionFact>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DropDatabaseFact {
+    pub name: QualifiedName,
+    pub if_exists: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessMethodTypeFact {
+    Table,
+    Index,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreateAccessMethodFact {
+    pub name: String,
+    pub method_type: AccessMethodTypeFact,
+    pub handler: QualifiedName,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DropAccessMethodFact {
+    pub name: String,
+    pub if_exists: bool,
+    pub cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreateTablespaceFact {
+    pub name: String,
+    pub owner: Option<RoleFact>,
+    pub location: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AlterTablespaceActionFact {
+    RenameTo(String),
+    OwnerTo(RoleFact),
+    SetOptions(Vec<AttributeFact>),
+    ResetOptions(Vec<AttributeFact>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AlterTablespaceFact {
+    pub name: String,
+    pub action: AlterTablespaceActionFact,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DropTablespaceFact {
+    pub name: String,
+    pub if_exists: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClusterFact {
+    pub table: Option<QualifiedName>,
+    pub index_name: Option<String>,
+    pub verbose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AlterSystemFact {
+    pub action: AlterRoleConfigActionFact,
 }

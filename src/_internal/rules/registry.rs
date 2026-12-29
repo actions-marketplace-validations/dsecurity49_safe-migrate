@@ -1,3 +1,5 @@
+//! Rule registry (`all_rules`) and rule metadata catalogue (`rules()` / `rule()`).
+
 use crate::_internal::report::violations::ViolationTier;
 use crate::_internal::rules::Rule;
 use crate::_internal::rules::conflict::ConflictRule;
@@ -6,15 +8,27 @@ use crate::_internal::rules::destructive::{
     CascadingDropRule, CreateTableAsSelectRule, DropDatabaseRule, DropSchemaCascadeRule,
     GeneralCascadeRule, ReversibilityRule, SizeAwareAddColumnRule, TypeChangeRewriteRule,
 };
+use crate::_internal::rules::dml::{
+    CascadingDeleteBlastRadiusRule, DmlAfterAccessExclusiveLockRule, SleepWhileHoldingLockRule,
+    UnboundedDmlRule, UnindexedDmlScanRule, UnindexedFkCascadeScanRule,
+};
 use crate::_internal::rules::drift::DriftDetectionRule;
 use crate::_internal::rules::expressions::VolatileDefaultRule;
 use crate::_internal::rules::functions::{BrokenComputeRule, FunctionVolatilityRule};
 use crate::_internal::rules::idempotency::IdempotencyRule;
-use crate::_internal::rules::indexes::ConcurrentIndexRule;
+use crate::_internal::rules::indexes::{ConcurrentIndexRule, RequireConcurrentReindexRule};
+use crate::_internal::rules::locks::LockRiskRule;
 use crate::_internal::rules::opaque::OpaqueDynamicSqlRule;
 use crate::_internal::rules::partitions::{PartitionLockRule, PartitionStrategyMismatchRule};
 use crate::_internal::rules::policies::RestrictivePolicyRule;
-use crate::_internal::rules::security::OverbroadGrantRule;
+use crate::_internal::rules::replication::{
+    BanReplicaIdentityDowngradeRule, ConcurrentSubscriptionInTransactionRule,
+    PublicationMissingReplicaIdentityRule, PublicationRowFilterEvictionRule,
+    ReplicaIdentityColumnMismatchRule, ReplicatedTableBreakingDdlRule,
+    SubscriptionUncoordinatedTeardownRule, UnboundedReplicaIdentityFullRule,
+    UnreplicatedSequenceWarningRule,
+};
+use crate::_internal::rules::security::{OverbroadGrantRule, SecurityDefinerWithoutSearchPathRule};
 use crate::_internal::rules::timeouts::{RequireLockTimeoutRule, RequireStatementTimeoutRule};
 use crate::_internal::rules::transactions::{
     AlterTypeAddValueRule, ConcurrentInsideTransactionRule, LockTableRule, VacuumFullRule,
@@ -147,7 +161,7 @@ pub(crate) static PRIMARY_RULES: &[RuleDescriptor] = &[
         "Flags column additions that can rewrite large tables.",
         "rewrite",
         SizeAwareAddColumnRule,
-        WITH_TIER1_THRESHOLD
+        WITH_ROW_THRESHOLDS
     ),
     descriptor!(
         "type-change-rewrite",
@@ -155,7 +169,7 @@ pub(crate) static PRIMARY_RULES: &[RuleDescriptor] = &[
         "Flags column type changes that rewrite data.",
         "rewrite",
         TypeChangeRewriteRule,
-        WITH_TIER1_THRESHOLD
+        WITH_ROW_THRESHOLDS
     ),
     descriptor!(
         "blocking-constraint",
@@ -172,6 +186,13 @@ pub(crate) static PRIMARY_RULES: &[RuleDescriptor] = &[
         "locking",
         ConcurrentIndexRule,
         WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "require-concurrent-reindex",
+        "Require concurrent reindex",
+        "Flags reindex operations that should use CONCURRENTLY.",
+        "locking",
+        RequireConcurrentReindexRule
     ),
     descriptor!(
         "require-lock-timeout",
@@ -202,6 +223,13 @@ pub(crate) static PRIMARY_RULES: &[RuleDescriptor] = &[
         "locking",
         PartitionLockRule,
         WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "lock-risk",
+        "Lock risk",
+        "Flags the lock mode and targets of DDL independent of table size.",
+        "locking",
+        LockRiskRule
     ),
     descriptor!(
         "partition-strategy-mismatch",
@@ -264,7 +292,8 @@ pub(crate) static PRIMARY_RULES: &[RuleDescriptor] = &[
         "Vacuum full",
         "Flags VACUUM FULL in migrations.",
         "locking",
-        VacuumFullRule
+        VacuumFullRule,
+        WITH_ROW_THRESHOLDS
     ),
     descriptor!(
         "opaque-dynamic-sql",
@@ -288,11 +317,129 @@ pub(crate) static PRIMARY_RULES: &[RuleDescriptor] = &[
         OverbroadGrantRule
     ),
     descriptor!(
+        "security-definer-without-search-path",
+        "SECURITY DEFINER without search_path",
+        "Flags SECURITY DEFINER functions and procedures that do not explicitly pin SET search_path.",
+        "access control",
+        SecurityDefinerWithoutSearchPathRule
+    ),
+    descriptor!(
         "schema-drift",
         "Schema drift",
         "Flags references missing from the baseline.",
         "correctness",
         DriftDetectionRule
+    ),
+    descriptor!(
+        "unbounded-dml",
+        "Unbounded DML",
+        "Flags UPDATE and DELETE statements without a WHERE clause.",
+        "locking",
+        UnboundedDmlRule,
+        WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "unindexed-dml-scan",
+        "Unindexed DML scan",
+        "Flags UPDATE, DELETE, and MERGE predicates that force sequential scans on large tables.",
+        "locking",
+        UnindexedDmlScanRule,
+        WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "unindexed-fk-cascade-scan",
+        "Unindexed foreign-key cascade scan",
+        "Flags parent DELETE and key UPDATE operations that scan unindexed foreign-key columns on large child tables.",
+        "locking",
+        UnindexedFkCascadeScanRule,
+        WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "cascading-delete-blast-radius",
+        "Cascading delete blast radius",
+        "Flags DELETE statements that cascade via ON DELETE CASCADE across large child tables.",
+        "data loss",
+        CascadingDeleteBlastRadiusRule,
+        WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "dml-after-access-exclusive-lock",
+        "DML in strong-lock DDL transaction",
+        "Flags bulk DML executed in the same transaction as strong-lock DDL on a large table.",
+        "locking",
+        DmlAfterAccessExclusiveLockRule,
+        WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "sleep-while-holding-lock",
+        "Sleep while holding transaction lock",
+        "Flags pg_sleep()/pg_sleep_for()/pg_sleep_until() called inside a transaction holding table or row locks.",
+        "locking",
+        SleepWhileHoldingLockRule
+    ),
+    descriptor!(
+        "publication-missing-replica-identity",
+        "Publication missing replica identity",
+        "Flags UPDATE/DELETE/MERGE on a published table with no usable replica identity.",
+        "availability",
+        PublicationMissingReplicaIdentityRule
+    ),
+    descriptor!(
+        "ban-replica-identity-downgrade",
+        "Replica identity downgrade",
+        "Flags DDL that removes or downgrades replica identity on a published table.",
+        "availability",
+        BanReplicaIdentityDowngradeRule
+    ),
+    descriptor!(
+        "replicated-table-breaking-ddl",
+        "Breaking DDL on replicated table",
+        "Flags DDL on published tables that can break logical replication subscribers.",
+        "availability",
+        ReplicatedTableBreakingDdlRule
+    ),
+    descriptor!(
+        "publication-row-filter-eviction",
+        "Publication row filter or column list eviction",
+        "Flags DROP COLUMN on a column referenced by a publication row filter or column list.",
+        "availability",
+        PublicationRowFilterEvictionRule
+    ),
+    descriptor!(
+        "replica-identity-column-mismatch",
+        "Replica identity column mismatch",
+        "Flags publications whose column list or row filter mismatches the table's replica identity.",
+        "availability",
+        ReplicaIdentityColumnMismatchRule
+    ),
+    descriptor!(
+        "unbounded-replica-identity-full",
+        "Unbounded REPLICA IDENTITY FULL",
+        "Flags REPLICA IDENTITY FULL on large tables due to WAL amplification and subscriber scans.",
+        "performance",
+        UnboundedReplicaIdentityFullRule,
+        WITH_ROW_THRESHOLDS
+    ),
+    descriptor!(
+        "concurrent-subscription-in-transaction",
+        "Subscription operation inside transaction",
+        "Flags subscription slot/refresh/failover operations inside a transaction block.",
+        "availability",
+        ConcurrentSubscriptionInTransactionRule
+    ),
+    descriptor!(
+        "subscription-uncoordinated-teardown",
+        "Uncoordinated publication drop",
+        "Flags DROP PUBLICATION when active logical replication slots or subscriptions exist.",
+        "availability",
+        SubscriptionUncoordinatedTeardownRule
+    ),
+    descriptor!(
+        "unreplicated-sequence-warning",
+        "Unreplicated sequence on published table",
+        "Warns that SERIAL/IDENTITY sequences on published tables are not replicated (< PG 19).",
+        "data loss",
+        UnreplicatedSequenceWarningRule
     ),
     descriptor!(
         "chain-conflict",
@@ -311,6 +458,69 @@ pub(crate) fn find_primary_rule(id: &str) -> Option<&'static RuleDescriptor> {
     PRIMARY_RULES.iter().find(|rule| rule.id == id)
 }
 
+/// A finding a primary rule emits under its own id.
+///
+/// These are not independently configurable, so they are not primary entries,
+/// but a report still has to name them: a consumer reads `rules` to label a
+/// finding, and one of these ids would otherwise appear with no title at all.
+pub(crate) struct SecondaryRule {
+    pub id: &'static str,
+    pub title: &'static str,
+}
+
+/// Every auxiliary id a primary rule can report, in evaluation order.
+const SECONDARY_RULES: &[SecondaryRule] = &[
+    SecondaryRule {
+        id: "blocking-index-constraint",
+        title: "Blocking index constraint",
+    },
+    SecondaryRule {
+        id: "set-storage-lock",
+        title: "Storage parameter lock",
+    },
+    SecondaryRule {
+        id: "table-rewrite-access-method",
+        title: "Table rewrite for access method",
+    },
+    SecondaryRule {
+        id: "require-concurrent-drop-index",
+        title: "Require concurrent drop index",
+    },
+    SecondaryRule {
+        id: "inline-suppression-disabled",
+        title: "Inline suppression disabled",
+    },
+    SecondaryRule {
+        id: "backwards-incompatible-rename",
+        title: "Backwards-incompatible rename",
+    },
+    SecondaryRule {
+        id: "destructive-object-drop",
+        title: "Destructive object or constraint drop",
+    },
+    SecondaryRule {
+        id: "indexed-collation-rebuild",
+        title: "Indexed collation rebuild",
+    },
+];
+
+/// The user-facing title of any rule id a report may carry.
+pub(crate) fn rule_title(id: &str) -> Option<&'static str> {
+    find_primary_rule(id)
+        .map(|descriptor| descriptor.title)
+        .or_else(|| {
+            SECONDARY_RULES
+                .iter()
+                .find(|rule| rule.id == id)
+                .map(|rule| rule.title)
+        })
+}
+
+#[cfg(test)]
+pub(crate) const ALL_SECONDARY_RULES: &[SecondaryRule] = SECONDARY_RULES;
+
+/// Validates global and per-rule thresholds; tier 1 must be at least tier 2,
+/// and only supported fields may be set.
 pub(crate) fn validate_rule_configuration(
     config: &crate::api::config::Config,
 ) -> Result<(), String> {
@@ -384,18 +594,21 @@ mod tests {
 
     #[test]
     fn descriptors_advertise_only_configuration_the_rules_consume() {
-        let tier1_only: HashSet<_> = [
-            "irreversible-migration",
+        let tier1_only: HashSet<_> = ["irreversible-migration"].into_iter().collect();
+        let both_thresholds: HashSet<_> = [
             "size-aware-add-column",
             "type-change-rewrite",
-        ]
-        .into_iter()
-        .collect();
-        let both_thresholds: HashSet<_> = [
             "blocking-constraint",
             "require-concurrent-index",
             "blocking-mat-view-refresh",
             "blocking-partition-mutation",
+            "vacuum-full",
+            "unbounded-dml",
+            "unindexed-dml-scan",
+            "unindexed-fk-cascade-scan",
+            "cascading-delete-blast-radius",
+            "dml-after-access-exclusive-lock",
+            "unbounded-replica-identity-full",
         ]
         .into_iter()
         .collect();
@@ -420,6 +633,15 @@ mod tests {
     #[test]
     fn stateful_rules_declare_their_required_capabilities() {
         let expected: HashSet<_> = [
+            "publication-missing-replica-identity",
+            "ban-replica-identity-downgrade",
+            "replicated-table-breaking-ddl",
+            "publication-row-filter-eviction",
+            "replica-identity-column-mismatch",
+            "unbounded-replica-identity-full",
+            "concurrent-subscription-in-transaction",
+            "subscription-uncoordinated-teardown",
+            "unreplicated-sequence-warning",
             "destructive-cascade",
             "size-aware-add-column",
             "type-change-rewrite",
@@ -433,6 +655,12 @@ mod tests {
             "concurrent-in-transaction",
             "alter-type-add-value-txn",
             "schema-drift",
+            "unbounded-dml",
+            "unindexed-dml-scan",
+            "unindexed-fk-cascade-scan",
+            "cascading-delete-blast-radius",
+            "dml-after-access-exclusive-lock",
+            "sleep-while-holding-lock",
         ]
         .into_iter()
         .collect();

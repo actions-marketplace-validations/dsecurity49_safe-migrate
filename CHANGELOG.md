@@ -5,6 +5,333 @@ commits and pull requests. Published binaries, checksums, and generated release
 notes are available on the
 [GitHub Releases page](https://github.com/dsecurity49/safe-migrate/releases).
 
+## v0.17.1 — 2026-12-23
+
+- **Linux glibc 2.28 compatibility (`cargo-zigbuild`)**: builds
+  `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` release binaries
+  against glibc 2.28 with `cargo-zigbuild` and verifies the packaged ELF symbol
+  floor (`<= GLIBC_2.28`), eliminating the `weak version 'GLIBC_2.39' not found`
+  stderr warning on Debian 12, Ubuntu 22.04, and RHEL 9 hosts.
+- **Trusted Publishing (OIDC) for crates.io and npm**: migrates the release
+  workflow to short-lived OIDC authentication via
+  `rust-lang/crates-io-auth-action` (crates.io) and Node 24 npm Trusted
+  Publishing (npm), removing long-lived `CARGO_REGISTRY_TOKEN` and `NPM_TOKEN`
+  secrets.
+
+## v0.17.0 — 2026-12-22
+
+- **Stronger `--no-cache` analysis, framework presets & strict lock timeouts**:
+  enables 32 syntactic and intra-migration rules without a schema cache while
+  keeping catalog-dependent checks honest in `not_evaluated`, adds
+  `--framework` / `framework` runner presets (11 frameworks inferring default
+  transaction wrapping), and adds opt-in `--strict-lock-timeout` /
+  `strict_lock_timeout = true` Tier 1 escalation.
+- **Layout-aware discovery, packaging & zero-DB onboarding**: adds
+  `lint-chain --layout auto|flat|prisma|diesel|drizzle|supabase|flyway`
+  recursive migration discovery, adds npm (`npx safe-migrate`) and Homebrew
+  release automation, and ships `examples/demo/` plus a 5-line `no-cache: 'true'`
+  GitHub Action starter and AI agent hook docs.
+- **Cache V14 (`SMCACHE14`) catalog expansion**: bumps the deterministic cache
+  format to **Cache V14** (`SMCACHE14`; run `safe-migrate sync` to upgrade from
+  V13) and syncs access methods, tablespaces, event triggers, default
+  privileges and non-table ACLs, foreign-data wrappers (`FDW`, servers, user
+  mappings, foreign tables), and extensibility catalogs (languages, transforms,
+  operators, operator families/classes, collations, conversions, text search).
+- **Expanded SQL modeling & `squawk-syntax` 2.72 AST adoption**: models `COPY`,
+  `CALL`, `EXPLAIN [ANALYZE]`, `PREPARE`/`EXECUTE`/`DEALLOCATE`, PG 17 `MERGE`
+  clauses, `CREATE AGGREGATE` support-function signatures, PG 19 `MERGE`/`SPLIT
+  PARTITION` bound arithmetic, and `ALTER SYSTEM` tainting, while adopting
+  `squawk-syntax` 2.72 typed routine bodies, source ranges, and literal/operator
+  accessors.
+- **WASM-compatible library build**: feature-gates native I/O behind default-on
+  `cli`, `sync`, and `cache-io` Cargo features so `--no-default-features`
+  compiles to pure Rust with `Baseline::from_uncompressed_bytes` and
+  `Baseline::to_uncompressed_bytes` for in-browser playgrounds.
+
+## v0.16.0 — 2026-12-16
+
+- **Logical replication & CDC safety (9 new rules)**: flags missing or downgraded
+  replica identity on published tables, `REPLICA IDENTITY FULL` on large tables,
+  breaking DDL on published tables, publication row-filter/column-list
+  evictions, replica identity column mismatches, concurrent subscription
+  operations inside transactions, uncoordinated publication drops, and
+  unreplicated sequences.
+- **DML selectivity, `DO` blocks & transaction safety**: uses synced `pg_stats`
+  to catch wide indexed DML and large `INSERT ... SELECT` operations, recognizes
+  bounded `ctid` TID scans, analyzes static SQL inside `DO` blocks, flags
+  `pg_sleep()` while holding locks, and adds `--assume-in-transaction`
+  (`assume_in_transaction = true`) with Tier 1 halts when a newly added enum
+  value is used in the same transaction.
+- **PostgreSQL 18 & rule accuracy**: tracks `NOT ENFORCED` foreign keys and
+  `ALTER CONSTRAINT ... ENFORCED` scans, promotes always-true RLS bypasses,
+  flags `SECURITY DEFINER` routines without `SET search_path`, flags unchecked
+  partition attaches, eliminates 0-row noise, and handles SQL expression forms
+  (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`) in routine bodies.
+- **Cache V13 & remote TLS**: consolidates the baseline cache into deterministic
+  **Cache V13** (`SMCACHE13`; run `safe-migrate sync` to upgrade from V12), adds
+  remote `rustls` TLS sync (`sslmode=require|verify-ca|verify-full`), and adds
+  `--encrypted-cache` and `lint-chain --file-list-nul`.
+- **GitHub Action**: adds diff-scoped PR checks (`changed-only: 'true'`),
+  durable encrypted baseline artifact fallback, trusted config loading
+  (`config-ref`), SLSA release attestation verification, and cross-OS cache
+  keys.
+
+## v0.15.1 — 2026-12-09
+
+- Fixed `safe-migrate sync` failing on databases with analyzed classic inherited
+  parent tables, and extended Cache V12 to `V12.3` with RLS policy column
+  dependencies while remaining readable from `V12.0`–`V12.2` caches (older caches
+  lack policy-column data; run `safe-migrate sync` to enable `DROP COLUMN` RLS
+  policy protection for existing policies).
+- Fixed PostgreSQL 18 false `chain-conflict` reports on named `ADD CONSTRAINT
+  ... NOT NULL ... NOT VALID` followed by `VALIDATE CONSTRAINT` and partitioned
+  `NOT VALID` foreign keys, and eliminated false `type-change-rewrite` alerts on
+  identical types/domains, `bit(n)` to `varbit`, identity `USING` casts, and
+  foreign tables.
+- Tightened RLS, schema, and DDL validation: warned on permissive `USING (true)`
+  policies in `CREATE POLICY`/`ALTER POLICY`, enforced `DROP COLUMN` without
+  `CASCADE` when referenced by an RLS policy, modeled embedded statements inside
+  `CREATE SCHEMA`, preserved quoted mixed-case index columns, rejected `ALTER
+  TABLE ONLY` check constraints on partitioned tables and transition tables on
+  non-`AFTER` triggers, and added `missing-idempotency` checks for `DROP
+  PROCEDURE`, `CREATE RULE`, and `DROP RULE`.
+- Hardened DML sargability and PostgreSQL version/syntax checks: flagged
+  arithmetic expressions, function wrappers, `<>`/`!=`, and `IS DISTINCT FROM`
+  under `unindexed-dml-scan`, honored `assume_pg_version` on `ALTER TABLE`
+  without a cache, added version gates for `REFRESH COLLATION VERSION` (< PG 15),
+  `VACUUM (PROCESS_MAIN)` (< PG 16), `COPY ... ON_ERROR` (< PG 17), and
+  `RETURNING OLD`/`NEW` (< PG 18), and rejected constant literal index keys,
+  leading UTF-8 BOMs, and unsupported `MERGE PARTITIONS`/`SPLIT PARTITION`
+  syntax.
+
+## v0.15.0 — 2026-12-08
+
+- Modeled `INSERT`, `UPDATE`, `DELETE`, and `MERGE` statements (including CTEs)
+  with catalog precondition checks and DML risk rules (`unbounded-dml`,
+  `unindexed-dml-scan`, and `unindexed-fk-cascade-scan`), catching full-table
+  scans hidden behind expression indexes, casts, or function wrappers.
+- Modeled `USER`/`GROUP` role aliases, all 22 `GRANT`/`REVOKE` privilege
+  families, `ALTER DEFAULT PRIVILEGES`, `REASSIGN OWNED` and `DROP OWNED`,
+  `ALTER POLICY`, and `CREATE`/`ALTER`/`DROP RULE`, along with RLS lockout and
+  exposure checks (`ENABLE`/`DISABLE ROW LEVEL SECURITY`, `DROP POLICY`,
+  `ALTER POLICY ... USING (false)`) and high-privilege role/grant guards.
+- Added `CREATE`/`DROP ACCESS METHOD`, `CREATE`/`ALTER`/`DROP TABLESPACE`,
+  `CLUSTER`, `CREATE`/`ALTER`/`DROP EVENT TRIGGER`, trigger dependency tracking,
+  and `ALTER SYSTEM`, plus operational rules for `autovacuum_enabled = false`,
+  `SET STATISTICS 0`, `IMMUTABLE` function body replacement, and
+  `TRUNCATE ... CASCADE` child locks.
+- Expanded PostgreSQL 14–18 differential validation across table rewrites
+  (domain `CHECK`/`NOT NULL` defaults, binary-coercible `text`/`citext` and
+  `cidr`/`inet` casts, UTC `timestamp`/`timestamptz`, `STABLE` built-in
+  defaults), default-partition locks, `WITH (...)` reloptions, `DEFAULT` and
+  `ALTER COLUMN TYPE` checks, and version gates (`NULLS NOT DISTINCT`,
+  publication column lists and row filters, `MERGE ... RETURNING`, partitioned
+  `SET ACCESS METHOD`, `uuidv4()`/`uuidv7()`, `NOT ENFORCED`, virtual generated
+  columns, and `WITHOUT OVERLAPS`).
+- Extended Cache V12 to `V12.2` with FK cascade maps, trigger timing/events,
+  default tablespace, and policy commands while remaining compatible with
+  `V12.0` and `V12.1` caches, fixed broken-pipe handling in `safe-migrate rules`,
+  and updated `serde_json` and workspace dependencies to clear `cargo audit`.
+
+## v0.14.0 — 2026-11-26
+
+- Added `ALTER ROUTINE` and `DROP ROUTINE` across functions, procedures, and
+  aggregates, along with routine option validation (`COST`, `ROWS`, `PARALLEL`,
+  `SUPPORT`, `SET`, `RESET`, `RESET ALL`), `[NO] DEPENDS ON EXTENSION`, and
+  `OWNER TO` checks.
+- Modeled SQL-standard (`BEGIN ATOMIC ... END`, `RETURN expr`) and `LANGUAGE sql`
+  routine body validation and dependencies across tables, columns, routines, and
+  types (including synced `pg_depend` edges and session/transaction/savepoint or
+  routine-level `SET [LOCAL] check_function_bodies` / `RESET check_function_bodies`),
+  and expanded `CREATE`/`DROP AGGREGATE` dependency and `OR REPLACE` identity checks.
+- Added user-defined casts (`CREATE CAST`, `DROP CAST`), extended statistics
+  (`CREATE`/`ALTER`/`DROP STATISTICS`, expression function dependencies, and
+  auto-drop on `DROP COLUMN`), and `ANALYZE`. Cache V12.1 records full `pg_cast`
+  entries and synced routine body dependencies while remaining compatible with
+  V12.0 caches.
+- Completed table-rewrite and lock-prediction coverage for `ALTER COLUMN ...
+  SET EXPRESSION`, `SET LOGGED` / `SET UNLOGGED`, and `ADD GENERATED ... AS
+  IDENTITY`, plus composite-attribute, foreign-key rewrite, and `DROP SCHEMA`
+  dependency fixes.
+
+## v0.13.0 — 2026-11-22
+
+- Added `lock-risk`, a size-independent Tier 3 advisory for lock modes on
+  constraints, indexes, partitions, `REINDEX`, materialized-view refreshes,
+  `TRUNCATE`, and domain changes; `set-storage-lock` covers storage parameters.
+  `blocking-partition-mutation` now estimates `ATTACH PARTITION` from partition
+  leaves, and operations outside the predictor are reported under
+  `not_evaluated` as `lock_prediction_unavailable`.
+- Expanded PostgreSQL modeling and state tracking for `ALTER TABLE IF EXISTS`
+  on absent relations, role renames, abort-skipped statements, validated
+  `SET NOT NULL`, and partition, foreign-key, identity, view, trigger,
+  composite, and constraint dependencies. This includes `VALIDATE CONSTRAINT`,
+  `EXECUTE` normalization, and failed compound-statement reporting;
+  `type-change-rewrite` no longer fires on an already-conflicted change.
+- Catalog sync and analysis are faster through scoped dependency lookups,
+  batched sequence reads, single-pass multi-action `ALTER TABLE` snapshots,
+  indexed cache validation, and typed journals with targeted snapshots. Cache
+  format 12 adds parsed index predicates and expression keys, range-type
+  identities, and search-path whitespace preservation; re-run
+  `safe-migrate sync`.
+- `lint` and `lint-chain --report-dir` write both reports in one pass;
+  unevaluated checks use a compact tiered summary; `init github-actions`
+  improves branch, authentication, and secret setup; PostgreSQL 14–18 bounds
+  are shared across the public API, cache validation, and sync; the unused
+  `OperationKind` is removed.
+- Inline suppressions now produce one located Tier 1
+  `inline-suppression-disabled` finding per directive, and aborted transactions
+  omit disabled or suppressed rules from `not_evaluated`. Sync ignores internal
+  PostgreSQL column metadata such as `pg_attver`.
+
+## v0.12.0 — 2026-10-31
+
+- Domains, extensions, sequences, and PostgreSQL type lifecycles are modeled
+  end to end, including defaults, constraints, ownership, renames, dependency
+  tracking, and cascading drops. Typed-table attribute changes require
+  `CASCADE`.
+- `schema-drift`, `missing-idempotency`, and destructive-cascade checks cover
+  domain, sequence, extension, composite, and base-type changes. Invalid
+  base-type option changes are reported as conflicts; offline analysis leaves
+  unprovable extension and sequence-runtime state unknown rather than guessing.
+- Cache V11 adds domain, sequence-runtime, extension, and expanded type state.
+  Re-run `safe-migrate sync`; older caches are rejected rather than misread, and
+  unlogged-sequence runtime values stay unknown on a standby.
+
+## v0.11.2 — 2026-10-24
+
+- Upgraded the pinned Squawk parser stack from 2.65.0 to 2.70.0, raising the
+  minimum supported Rust version to 1.99.
+- The cache layout now carries aggregate kind and direct-argument metadata.
+  Re-run `safe-migrate sync`; a cache written before this layout is rejected
+  rather than misread.
+- View analysis rejects `count(*)` and aggregate-only clauses that resolve to a
+  scalar routine; aggregate overload resolution matches PostgreSQL, including
+  ordered-set, hypothetical, and user-defined aggregates. Quoted `"serial"` is
+  an ordinary type.
+- The built-in type and aggregate fallbacks were regenerated from PostgreSQL
+  18.6, including preferred-type flags and ordered-set aggregate signatures.
+- JSON reports now include the `inline-suppression-disabled` rule title, so
+  every emitted rule id is labeled in the top-level `rules` map.
+
+## v0.11.1 — 2026-10-20
+
+- The Markdown report shows how many checks did not run and collapses their
+  rules and remedies into one expandable table grouped by cause, instead of
+  repeating the same remedy for every rule. The terminal report groups them the
+  same way.
+- Aggregate overload resolution now follows PostgreSQL for variadic element
+  types, explicit `VARIADIC` arrays, and omitted trailing defaults.
+- Corrected generated constraint names, inherited foreign-key columns,
+  partition column matching, version-gated privilege and subscription behavior,
+  multirange names, and scoped routine dependency identities.
+
+## v0.11.0 — 2026-10-19
+
+- Report JSON schema version 3: violation fields are dropped, rule titles move
+  to a top-level `rules` map, and consumers must branch on `schema_version`.
+- Routine identity is checked as PostgreSQL does: return type and `SETOF`, named
+  parameters, default count, and `RETURNS TABLE`/`OUT` as the row they define.
+- `REINDEX` rejects `SYSTEM CONCURRENTLY` and the `SCHEMA`/`DATABASE`/`SYSTEM`
+  forms inside a transaction block.
+- `CREATE INDEX` validates key and `INCLUDE` columns and skips an `IF NOT EXISTS`
+  name held by any relation; an index over a projection we could not derive is no
+  longer a false conflict.
+- Partitioned child indexes, including `ON ONLY` and equivalent-index reuse, are
+  modeled, and `DROP INDEX` on an attached index is reported, not bypassed by
+  `CASCADE` or `IF EXISTS`.
+- `DROP TYPE`/`DROP DOMAIN`/`DROP SCHEMA` `CASCADE` is transitive and otherwise
+  names its dependents; renaming or moving a referenced routine or type still
+  reports dropping the new name.
+- A view depends on every routine and type in its body, which catalog-synchronized
+  views now carry — run `safe-migrate sync`.
+- `CREATE OR REPLACE VIEW` rejects a renamed, retyped or dropped leading column;
+  `CREATE VIEW`/`CREATE MATERIALIZED VIEW` apply an explicit column list, and
+  `REFRESH ... CONCURRENTLY` needs a usable unique index.
+- `CREATE SEQUENCE`/`ALTER SEQUENCE` merge options in PostgreSQL's order and
+  report a repeat, zero increment, non-positive cache, unordered bounds or an
+  out-of-range start.
+- `SET (...)`/`RESET (...)` options are validated by relation kind and version: a
+  view by its own set, a table or materialized view by the heap set, a column by
+  the attribute set, an index by its access method's set; a partitioned table
+  refuses any storage parameter and a foreign table the action.
+- Any namespace other than `toast.` is refused; a `toast.` option is checked
+  against the TOAST table's own set and dropped when the relation has none, and a
+  name the option table cannot place taints.
+- A name without a value means `true`, apart from an explicitly empty string,
+  which stays empty rather than its quotes; `RESET` refuses a value.
+- An option name folds like any identifier, a string literal is the value it
+  spells, a `check_option` is refused unless the view is automatically updatable,
+  and an `ALTER TABLE` action only where PostgreSQL allows one.
+- An unqualified call is placed against the search path by name and argument types
+  before it counts as an aggregate.
+- Built-in types are read from `pg_catalog.pg_type`; a type declaration the server
+  would refuse is reported, and a `character(n)` length change is a rewrite.
+- A scoped baseline remembers the schemas that existed at synchronization, so
+  resolution no longer taints on an absent schema, and a routine never resolves in
+  `pg_temp`.
+- A Tier 1 check that did not run, or a rule declined for an out-of-baseline
+  target, is recorded as not evaluated and caps the verdict at `CAUTIOUS`.
+- `GRANT`/`REVOKE` per-membership options are refused only for a known pre-16
+  version, a grantee named by the statement is reported even outside the baseline,
+  and `assume_pg_version` accepts only 14–18.
+- Name resolution follows the synchronized session's search path, and an
+  unqualified `CREATE` places at the first writable schema. Cache format V10; run
+  `safe-migrate sync`.
+
+## v0.10.0 — 2026-10-02
+
+- Range types are read from the baseline and their constructor is owned by the
+  type, so `DROP TYPE` no longer halts and dropping the constructor is reported.
+  Cache format V9; run `safe-migrate sync`.
+- Findings name the object they concern, using plain names instead of
+  angle-bracket placeholders, and fall back to `unknown statement`. A
+  subscription is now reported as one rather than as a publication.
+- `CREATE TYPE ... AS RANGE` and `CREATE TYPE ... (INPUT = ...)` are modeled as
+  the `range` and `base` type kinds instead of the opaque path.
+- `schema-drift` fires for a relation provably absent from the baseline, and
+  only taints otherwise.
+- `ALTER INDEX ... ATTACH PARTITION` records the parent/child relationship, so
+  dropping a partitioned index drops its attached children.
+- Routine identity matches PostgreSQL's argument-type-OID keying, and renaming
+  a type preserves dependents' schema qualification.
+- `ALTER INDEX ... SET STATISTICS n` is validated, including numeric column
+  targets and PostgreSQL's clamped upper bound.
+- Added `require-concurrent-reindex` and `ALTER MATERIALIZED VIEW` /
+  `ALTER INDEX` modeling, bringing the rule count to 30.
+- Type modifiers are bounded to the ranges PostgreSQL accepts, `bpchar` without
+  a length no longer collapses to `char`, and `timestamp(p) with time zone`
+  keeps its qualifier when a precision precedes it.
+- `REINDEX` and `ALTER INDEX` resolve against interrupted and crashed
+  concurrent-operation catalog states; `REINDEX CONCURRENTLY` in a transaction
+  block is flagged, and temporary tables and exclusion-backing indexes no
+  longer draw false positives.
+- Inline suppressions are disabled by default; set
+  `allow_inline_suppressions = true` to restore them.
+- Finding severity is no longer weakened by uncertainty elsewhere in the
+  migration; `Finding.certainty` carries that instead.
+- Name resolution now matches the live server: an empty `search_path` places
+  nothing in `public`, temporary relations resolve in the session's temporary
+  schema, and scoped `sync` reads the path before pinning to `pg_catalog`.
+- `ALTER VIEW` / `ALTER MATERIALIZED VIEW` `SET`/`RESET` options are modeled,
+  rejected by version, or tainted rather than dropped.
+- Views created from DDL carry the same columns as catalog-synchronized views;
+  `ALTER TABLE ... SET SCHEMA` is no longer silently dropped.
+
+## v0.9.3 — 2026-09-23
+
+- Upgraded the pinned Squawk parser stack from 2.64.0 to 2.65.0.
+- Fixed privilege analysis for role names that are SQL keywords.
+- Fixed serial/identity detection in `sync` so a column default that is the text
+  literal `nextval('...')` is no longer mistaken for an implicit sequence.
+
+## v0.9.2 — 2026-09-22
+
+- Supported exact recursive propagation for inherited/partitioned column renames.
+- Validated `DETACH CONCURRENTLY` interrupted/crashed catalog states against live PostgreSQL.
+- Unified data-type classification for array elements and partition literals.
+- Extracted exact partition-key definitions natively at AST visitor time.
+
 ## v0.9.1 — 2026-09-19
 
 - Stabilized typed-table catalog synchronization, preventing layout-validation

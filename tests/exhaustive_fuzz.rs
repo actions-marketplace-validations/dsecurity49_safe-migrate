@@ -268,7 +268,10 @@ mod exhaustive_fuzz_tests {
         let engine = setup_engine();
         let mut state = setup_state();
         let v = engine
-            .analyze("DO $$ BEGIN RAISE NOTICE 'x'; END $$;", &mut state)
+            .analyze(
+                "DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$;",
+                &mut state,
+            )
             .unwrap();
         assert!(v.iter().any(|v| v.rule_id == "opaque-dynamic-sql"));
     }
@@ -336,11 +339,12 @@ mod exhaustive_fuzz_tests {
                 &mut state,
             )
             .unwrap();
-        assert!(
-            violations
-                .iter()
-                .any(|violation| violation.rule_id == "opaque-dynamic-sql")
-        );
+        assert!(violations.iter().any(|violation| {
+            violation.rule_id == "chain-conflict"
+                && violation
+                    .reason
+                    .contains("multiple assignments to same column \"name\"")
+        }));
     }
 
     #[test]
@@ -398,7 +402,10 @@ mod exhaustive_fuzz_tests {
         let mut state = AnalysisState::new(cache);
 
         engine
-            .analyze("BEGIN; DO $$ BEGIN END $$; ROLLBACK;", &mut state)
+            .analyze(
+                "BEGIN; DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; ROLLBACK;",
+                &mut state,
+            )
             .unwrap();
         assert_eq!(
             state.local.confidence,
@@ -411,7 +418,10 @@ mod exhaustive_fuzz_tests {
         let engine = setup_engine();
         let mut state = setup_state();
         engine
-            .analyze("DO $$ BEGIN NULL; END $$;", &mut state)
+            .analyze(
+                "DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$;",
+                &mut state,
+            )
             .unwrap();
         assert_eq!(
             state.local.confidence,
@@ -437,7 +447,10 @@ mod exhaustive_fuzz_tests {
         let engine = setup_engine();
         let mut state = setup_state();
         let v = engine
-            .analyze("BEGIN; DO $$ BEGIN NULL; END $$; ROLLBACK;", &mut state)
+            .analyze(
+                "BEGIN; DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; ROLLBACK;",
+                &mut state,
+            )
             .unwrap();
         assert!(!v.is_empty());
     }
@@ -487,7 +500,7 @@ mod exhaustive_fuzz_tests {
             })
             .expect("releasing a savepoint discarded by ROLLBACK TO must be reported");
         assert_eq!(conflict.object_kind, ObjectKind::Unknown);
-        assert_eq!(conflict.object_name, "<migration-state>");
+        assert_eq!(conflict.object_name, "migration state");
         assert!(conflict.recipe.contains("schema state"));
         assert!(!conflict.recipe.contains("each column"));
         assert!(state.local.transactions.is_empty());
@@ -497,22 +510,39 @@ mod exhaustive_fuzz_tests {
     // Confidence and tier changes.
 
     #[test]
-    fn fuzz_tier_001_do_block_downgrades_tier1() {
+    fn fuzz_tier_001_do_block_taints_certainty_not_severity() {
+        use safe_migrate::_internal::report::violations::ViolationTier;
+
         let engine = setup_engine();
         let cache = cache_with_table("public", "users", Some(100));
         let mut state = AnalysisState::new(cache);
 
-        let v = engine
-            .analyze("DO $$ BEGIN NULL; END $$; DROP TABLE users;", &mut state)
+        let findings = engine
+            .analyze_chain_with_locations(
+                &[(
+                    "001.sql".to_string(),
+                    "DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; DROP TABLE users;"
+                        .to_string(),
+                )],
+                &mut state,
+            )
             .unwrap();
-        for violation in &v {
-            if violation.tier == safe_migrate::_internal::report::violations::ViolationTier::Tier1 {
-                panic!(
-                    "Expected no Tier1 after DO block taint, got: {} ({})",
-                    violation.rule_id, violation.reason
-                );
-            }
-        }
+
+        let drops: Vec<_> = findings
+            .iter()
+            .filter(|f| f.violation.object_name.contains("users"))
+            .collect();
+        assert!(
+            drops
+                .iter()
+                .any(|f| f.violation.tier == ViolationTier::Tier1),
+            "DROP TABLE keeps Tier1 regardless of earlier unmodeled state: {drops:?}"
+        );
+        use safe_migrate::api::Certainty;
+        assert!(
+            drops.iter().all(|f| f.certainty == Certainty::Tainted),
+            "state after a DO block is unknowable, so certainty must drop: {drops:?}"
+        );
     }
 
     #[test]
@@ -537,7 +567,10 @@ mod exhaustive_fuzz_tests {
 
         // Taint, rollback, then exact drop
         engine
-            .analyze("BEGIN; DO $$ BEGIN NULL; END $$; ROLLBACK;", &mut state)
+            .analyze(
+                "BEGIN; DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; ROLLBACK;",
+                &mut state,
+            )
             .unwrap();
         assert_eq!(
             state.local.confidence,
@@ -552,23 +585,43 @@ mod exhaustive_fuzz_tests {
     }
 
     #[test]
-    fn fuzz_tier_004_multiple_taints_stay_downgraded() {
+    fn fuzz_tier_004_multiple_taints_stay_uncertain() {
+        use safe_migrate::_internal::report::violations::ViolationTier;
+        use safe_migrate::api::Certainty;
+
         let engine = setup_engine();
         let cache = cache_with_table("public", "users", Some(100));
         let mut state = AnalysisState::new(cache);
 
         engine
-            .analyze("DO $$ BEGIN NULL; END $$;", &mut state)
+            .analyze(
+                "DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$;",
+                &mut state,
+            )
             .unwrap();
         engine
-            .analyze("DO $$ BEGIN NULL; END $$;", &mut state)
-            .unwrap();
-        let v = engine.analyze("DROP TABLE users;", &mut state).unwrap();
-        assert!(
-            !v.iter().any(
-                |v| v.tier == safe_migrate::_internal::report::violations::ViolationTier::Tier1
+            .analyze(
+                "DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$;",
+                &mut state,
             )
+            .unwrap();
+        let findings = engine
+            .analyze_chain_with_locations(
+                &[("001.sql".to_string(), "DROP TABLE users;".to_string())],
+                &mut state,
+            )
+            .unwrap();
+
+        let drops: Vec<_> = findings
+            .iter()
+            .filter(|f| f.violation.object_name.contains("users"))
+            .collect();
+        assert!(
+            drops
+                .iter()
+                .any(|f| f.violation.tier == ViolationTier::Tier1)
         );
+        assert!(drops.iter().all(|f| f.certainty == Certainty::Tainted));
     }
 
     // Cascades and dependencies.
@@ -643,7 +696,7 @@ mod exhaustive_fuzz_tests {
         let mut state = setup_state();
         let v = engine
             .analyze(
-                "DO $$ BEGIN NULL; END $$; CREATE TABLE t1 (id int); DO $$ BEGIN NULL; END $$; ALTER TABLE t1 ADD COLUMN x int;",
+                "DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; CREATE TABLE t1 (id int); DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; ALTER TABLE t1 ADD COLUMN x int;",
                 &mut state,
             )
             .unwrap();
@@ -660,7 +713,7 @@ mod exhaustive_fuzz_tests {
         let mut state = setup_state();
         let v = engine
             .analyze(
-                "BEGIN; DO $$ BEGIN NULL; END $$; CREATE TABLE t1 (id int); ROLLBACK;",
+                "BEGIN; DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; CREATE TABLE t1 (id int); ROLLBACK;",
                 &mut state,
             )
             .unwrap();
@@ -673,7 +726,7 @@ mod exhaustive_fuzz_tests {
         let mut state = setup_state();
         let v = engine
             .analyze(
-                "BEGIN; CREATE TABLE t1 (id int); SAVEPOINT s1; DO $$ BEGIN NULL; END $$; ALTER TABLE t1 ADD COLUMN x int; ROLLBACK TO s1; COMMIT;",
+                "BEGIN; CREATE TABLE t1 (id int); SAVEPOINT s1; DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; ALTER TABLE t1 ADD COLUMN x int; ROLLBACK TO s1; COMMIT;",
                 &mut state,
             )
             .unwrap();
@@ -819,7 +872,7 @@ mod exhaustive_fuzz_tests {
         let mut state = setup_state();
         let v = engine
             .analyze(
-                "DO $$ BEGIN NULL; END $$; DROP TABLE nonexistent; VACUUM FULL t1;",
+                "DO $$ BEGIN EXECUTE format('SELECT %s', 1); END $$; DROP TABLE nonexistent; VACUUM FULL t1;",
                 &mut state,
             )
             .unwrap();

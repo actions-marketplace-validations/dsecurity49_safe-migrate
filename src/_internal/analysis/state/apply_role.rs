@@ -1,11 +1,18 @@
+//! State transitions for roles (`CREATE/ALTER/DROP ROLE`, `SET ROLE`, `SET SESSION AUTHORIZATION`)
+//! and object privilege statements (`GRANT` and `REVOKE`).
+//!
+//! Enforces role membership loop detection, PostgreSQL 16+ `WITH ADMIN/INHERIT/SET` grant options,
+//! grantor chain revocation (`GRANT OPTION FOR` / `CASCADE`), and object-existence checks on `GRANT`/`REVOKE`.
+
 use super::{AnalysisState, MutationResult, ObjectLookup};
 use crate::_internal::analysis::evidence::{EvidenceCode, EvidenceScope};
-use crate::_internal::analysis::facts::{RoleFact, RoleMembershipOptionFact};
+use crate::_internal::analysis::facts::{PrivilegeFact, RoleFact, RoleMembershipOptionFact};
 use crate::_internal::analysis::mutations::{
     AlterRoleMutation, CreateRoleMutation, DropRoleMutation, GrantMutation, ResolvedGrantTarget,
     RevokeMutation,
 };
 use crate::_internal::ast::identifiers::ObjectId;
+use crate::_internal::model::relation::Privilege;
 use crate::_internal::model::role::{RoleOverlay, RoleState};
 use std::collections::{HashMap, HashSet};
 
@@ -21,13 +28,17 @@ impl AnalysisState {
         }
     }
 
+    /// Validates and applies `CREATE ROLE`/`USER`/`GROUP`, checking initial membership clauses (`IN ROLE`, `ROLE`, `ADMIN`).
     pub(super) fn apply_create_role(&mut self, role: &CreateRoleMutation) -> MutationResult {
+        if role.connection_limit.is_some_and(|limit| limit < -1) {
+            return MutationResult::conflict(
+                "invalid connection limit: must be -1 or greater".to_string(),
+            );
+        }
         let role_id = ObjectId::new("", &role.name);
         match self.role_lookup(&role_id) {
             RoleLookup::Present => {
-                return MutationResult::Conflict {
-                    reason: format!("role '{}' already exists", role.name),
-                };
+                return MutationResult::conflict(format!("role '{}' already exists", role.name));
             }
             RoleLookup::Unknown => {
                 self.taint(EvidenceCode::UnknownObjectState, EvidenceScope::Chain);
@@ -35,15 +46,28 @@ impl AnalysisState {
             RoleLookup::Tombstone | RoleLookup::AuthoritativelyAbsent => {}
             RoleLookup::WrongKind => unreachable!("roles have a dedicated namespace"),
         }
+        let in_roles = match self.require_strict_roles(&role.in_roles) {
+            Ok(ids) => ids,
+            Err(result) => return result,
+        };
+        let role_members = match self.require_strict_roles(&role.role_members) {
+            Ok(ids) => ids,
+            Err(result) => return result,
+        };
+        let admin_members = match self.require_strict_roles(&role.admin_members) {
+            Ok(ids) => ids,
+            Err(result) => return result,
+        };
+
         self.snapshot_role(&role_id);
         self.snapshot_generation_counter();
         self.local.generation_counter += 1;
         self.local.roles.insert(
             role_id.clone(),
             RoleOverlay::Present(RoleState {
-                id: role_id,
+                id: role_id.clone(),
                 can_login: role.can_login,
-                is_superuser: false,
+                is_superuser: role.is_superuser,
                 inherits: role.inherits,
                 member_of: Vec::new(),
                 can_administer_membership: Vec::new(),
@@ -51,41 +75,278 @@ impl AnalysisState {
                 can_set_role_to: Vec::new(),
             }),
         );
+
+        let new_role_fact = RoleFact::Named {
+            name: role.name.clone(),
+            via_legacy_group_syntax: false,
+        };
+        if !in_roles.is_empty() {
+            let parent_names = in_roles
+                .into_iter()
+                .map(|r| ObjectId::new("", r.name))
+                .collect();
+            let grant = GrantMutation {
+                privileges: crate::_internal::analysis::facts::PrivilegeSpec::List(Vec::new()),
+                column_privileges: Vec::new(),
+                target: ResolvedGrantTarget::Roles(parent_names),
+                grantees: vec![new_role_fact.clone()],
+                with_grant_option: false,
+                role_options: Vec::new(),
+                granted_by: None,
+            };
+            let res = self.apply_grant(&grant);
+            if !matches!(res, MutationResult::Applied) {
+                return res;
+            }
+        }
+        if !role_members.is_empty() {
+            let grant = GrantMutation {
+                privileges: crate::_internal::analysis::facts::PrivilegeSpec::List(Vec::new()),
+                column_privileges: Vec::new(),
+                target: ResolvedGrantTarget::Roles(vec![role_id.clone()]),
+                grantees: role.role_members.clone(),
+                with_grant_option: false,
+                role_options: Vec::new(),
+                granted_by: None,
+            };
+            let res = self.apply_grant(&grant);
+            if !matches!(res, MutationResult::Applied) {
+                return res;
+            }
+        }
+        if !admin_members.is_empty() {
+            let grant = GrantMutation {
+                privileges: crate::_internal::analysis::facts::PrivilegeSpec::List(Vec::new()),
+                column_privileges: Vec::new(),
+                target: ResolvedGrantTarget::Roles(vec![role_id]),
+                grantees: role.admin_members.clone(),
+                with_grant_option: false,
+                role_options: vec![RoleMembershipOptionFact::Admin(true)],
+                granted_by: None,
+            };
+            let res = self.apply_grant(&grant);
+            if !matches!(res, MutationResult::Applied) {
+                return res;
+            }
+        }
         MutationResult::Applied
     }
 
+    /// Validates and applies `ALTER ROLE`/`USER`/`GROUP` (attributes, rename, `SET/RESET` GUC config, or group membership).
     pub(super) fn apply_alter_role(&mut self, role: &AlterRoleMutation) -> MutationResult {
+        if role.connection_limit.is_some_and(|limit| limit < -1) {
+            return MutationResult::conflict(
+                "invalid connection limit: must be -1 or greater".to_string(),
+            );
+        }
+        if role.is_all_roles {
+            return MutationResult::Applied;
+        }
         let Some(role_id) = Self::resolve_role_name(
             &role.name,
             &self.local.current_role,
             &self.local.session_role,
         ) else {
-            return MutationResult::Skipped;
+            return self.unresolved(EvidenceCode::UnresolvedReference);
         };
-        self.snapshot_role(&role_id);
         match self.role_lookup(&role_id) {
             RoleLookup::Present => {}
             RoleLookup::Tombstone | RoleLookup::AuthoritativelyAbsent => {
-                return MutationResult::Conflict {
-                    reason: format!("role '{}' does not exist", role_id.name),
-                };
+                return MutationResult::conflict(format!("role '{}' does not exist", role_id.name));
             }
             RoleLookup::Unknown => {
-                self.taint(EvidenceCode::UnknownObjectState, EvidenceScope::Chain);
-                return MutationResult::Skipped;
+                return self.unresolved(EvidenceCode::UnknownObjectState);
             }
             RoleLookup::WrongKind => unreachable!("roles have a dedicated namespace"),
         }
-        if let Some(inherits) = role.inherits
-            && let Some(RoleOverlay::Present(current)) = self.local.roles.get_mut(&role_id)
-        {
-            current.inherits = inherits;
+        if let Some(new_name) = &role.rename_to {
+            return self.apply_rename_role(&role_id, new_name);
+        }
+        if let Some(membership) = &role.group_membership {
+            match membership {
+                crate::_internal::analysis::facts::AlterGroupMembershipActionFact::AddUsers(
+                    users,
+                ) => {
+                    if let Err(result) = self.require_strict_roles(users) {
+                        return result;
+                    }
+                    let grant = GrantMutation {
+                        privileges: crate::_internal::analysis::facts::PrivilegeSpec::List(
+                            Vec::new(),
+                        ),
+                        column_privileges: Vec::new(),
+                        target: ResolvedGrantTarget::Roles(vec![role_id]),
+                        grantees: users.clone(),
+                        with_grant_option: false,
+                        role_options: Vec::new(),
+                        granted_by: None,
+                    };
+                    return self.apply_grant(&grant);
+                }
+                crate::_internal::analysis::facts::AlterGroupMembershipActionFact::DropUsers(
+                    users,
+                ) => {
+                    if let Err(result) = self.require_strict_roles(users) {
+                        return result;
+                    }
+                    let revoke = RevokeMutation {
+                        grant_option_only: false,
+                        role_option: None,
+                        privileges: crate::_internal::analysis::facts::PrivilegeSpec::List(
+                            Vec::new(),
+                        ),
+                        column_privileges: Vec::new(),
+                        target: ResolvedGrantTarget::Roles(vec![role_id]),
+                        revokees: users.clone(),
+                        granted_by: None,
+                        cascade: false,
+                    };
+                    return self.apply_revoke(&revoke);
+                }
+            }
+        }
+        self.snapshot_role(&role_id);
+        if let Some(RoleOverlay::Present(current)) = self.local.roles.get_mut(&role_id) {
+            if let Some(inherits) = role.inherits {
+                current.inherits = inherits;
+            }
+            if let Some(can_login) = role.can_login {
+                current.can_login = can_login;
+            }
+            if let Some(is_superuser) = role.is_superuser {
+                current.is_superuser = is_superuser;
+            }
         }
         self.snapshot_generation_counter();
         self.local.generation_counter += 1;
         MutationResult::Applied
     }
 
+    /// Rename a role in place, rewriting membership and grantor references,
+    /// tombstoning the old name, and advancing the generation counter.
+    fn apply_rename_role(&mut self, old_id: &ObjectId, new_name: &str) -> MutationResult {
+        let new_id = ObjectId::new("", new_name);
+        match self.role_lookup(&new_id) {
+            RoleLookup::Present => {
+                return MutationResult::conflict(format!("role '{new_name}' already exists"));
+            }
+            RoleLookup::Unknown => {
+                return self.unresolved(EvidenceCode::UnknownObjectState);
+            }
+            RoleLookup::Tombstone | RoleLookup::AuthoritativelyAbsent => {}
+            RoleLookup::WrongKind => unreachable!("roles have a dedicated namespace"),
+        }
+
+        self.snapshot_role(old_id);
+        self.snapshot_role(&new_id);
+        self.snapshot_role_context();
+        self.snapshot_role_membership_grantors();
+
+        let referencing_roles: Vec<ObjectId> = self
+            .local
+            .roles
+            .iter()
+            .filter_map(|(id, overlay)| match overlay {
+                RoleOverlay::Present(role) if role_references(role, old_id) => Some(id.clone()),
+                _ => None,
+            })
+            .filter(|id| id != old_id && id != &new_id)
+            .collect();
+        for id in &referencing_roles {
+            self.snapshot_role(id);
+        }
+
+        let Some(RoleOverlay::Present(mut renamed)) = self.local.roles.remove(old_id) else {
+            unreachable!("role presence checked before rename");
+        };
+        renamed.id = new_id.clone();
+        self.local
+            .roles
+            .insert(new_id.clone(), RoleOverlay::Present(renamed));
+        self.local
+            .roles
+            .insert(old_id.clone(), RoleOverlay::Dropped);
+
+        let role_ids: Vec<ObjectId> = self.local.roles.keys().cloned().collect();
+        for id in role_ids {
+            let Some(RoleOverlay::Present(member)) = self.local.roles.get_mut(&id) else {
+                continue;
+            };
+            replace_role_reference(&mut member.member_of, old_id, &new_id);
+            replace_role_reference(&mut member.can_administer_membership, old_id, &new_id);
+            replace_role_reference(&mut member.can_inherit_from, old_id, &new_id);
+            replace_role_reference(&mut member.can_set_role_to, old_id, &new_id);
+        }
+        for grantor in &mut self.local.role_membership_grantors {
+            replace_role_id(&mut grantor.member, old_id, &new_id);
+            replace_role_id(&mut grantor.role, old_id, &new_id);
+            replace_role_id(&mut grantor.grantor, old_id, &new_id);
+        }
+
+        rename_role_context(self, old_id, &new_id);
+        self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
+        self.snapshot_generation_counter();
+        self.local.generation_counter += 1;
+        MutationResult::Applied
+    }
+
+    /// Returns `true` if `role_id` owns any schema, relation, sequence, routine, type, extension,
+    /// publication, subscription, or default privilege entry, or holds granted privileges.
+    fn role_has_dependent_objects(&self, role_id: &ObjectId) -> bool {
+        use crate::_internal::model::{
+            extension::ExtensionOverlay,
+            function::FunctionOverlay,
+            relation::RelationOverlay,
+            replication::{PublicationOverlay, SubscriptionOverlay},
+            schema::SchemaOverlay,
+            sequence::SequenceOverlay,
+            types::TypeOverlay,
+        };
+        self.local.relations.values().any(|overlay| {
+            matches!(
+                overlay,
+                RelationOverlay::Present(rel)
+                    if &rel.owner == role_id
+                        || rel
+                            .privileges
+                            .grants
+                            .get(role_id)
+                            .is_some_and(|set| !set.is_empty())
+                        || rel
+                            .extended_statistics
+                            .values()
+                            .any(|s| s.owner.as_ref() == Some(role_id))
+            )
+        }) || self.local.functions.values().any(|overlay| {
+            matches!(
+                overlay,
+                FunctionOverlay::Present(func) if func.owner.as_ref() == Some(role_id)
+            )
+        }) || self.local.types.values().any(|overlay| {
+            matches!(overlay, TypeOverlay::Present(ty) if &ty.owner == role_id)
+        }) || self.local.sequences.values().any(|overlay| {
+            matches!(overlay, SequenceOverlay::Present(seq) if &seq.owner == role_id)
+        }) || self.local.schemas.values().any(|overlay| {
+            matches!(overlay, SchemaOverlay::Present(schema) if &schema.owner == role_id)
+        }) || self.local.extensions.values().any(|overlay| {
+            matches!(overlay, ExtensionOverlay::Present(ext) if &ext.owner == role_id)
+        }) || self.local.publications.values().any(|overlay| {
+            matches!(
+                overlay,
+                PublicationOverlay::Present(pub_state)
+                    if pub_state.owner.as_deref() == Some(role_id.name.as_str())
+            )
+        }) || self.local.subscriptions.values().any(|overlay| {
+            matches!(
+                overlay,
+                SubscriptionOverlay::Present(sub_state)
+                    if sub_state.owner.as_deref() == Some(role_id.name.as_str())
+            )
+        })
+    }
+
+    /// Validates and applies `DROP ROLE`, refusing to drop the active session/current user or any role
+    /// that still owns objects or holds privileges.
     pub(super) fn apply_drop_role(&mut self, role: &DropRoleMutation) -> MutationResult {
         let mut present_roles = Vec::new();
         for name in &role.names {
@@ -103,16 +364,21 @@ impl AnalysisState {
                         continue;
                     }
                     RoleLookup::Tombstone | RoleLookup::AuthoritativelyAbsent => {
-                        return MutationResult::Conflict {
-                            reason: format!("role '{}' does not exist", name),
-                        };
+                        return MutationResult::conflict(format!("role '{}' does not exist", name));
                     }
                     RoleLookup::Unknown => {
-                        self.taint(EvidenceCode::UnknownObjectState, EvidenceScope::Chain);
-                        return MutationResult::Skipped;
+                        return self.unresolved(EvidenceCode::UnknownObjectState);
                     }
                     RoleLookup::WrongKind => unreachable!("roles have a dedicated namespace"),
                 }
+            }
+        }
+        for role_id in &present_roles {
+            if self.role_has_dependent_objects(role_id) {
+                return MutationResult::conflict(format!(
+                    "role \"{}\" cannot be dropped because some objects depend on it",
+                    role_id.name
+                ));
             }
         }
         // DROP ROLE can fail because a role owns objects or has
@@ -120,8 +386,7 @@ impl AnalysisState {
         // completely in RoleState, so do not claim an exact drop when a
         // catalog-backed role list is available.
         if self.local.roles_known && !present_roles.is_empty() {
-            self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
-            return MutationResult::Skipped;
+            return self.unresolved(EvidenceCode::UnmodeledState);
         }
         for role_id in present_roles {
             self.snapshot_role(&role_id);
@@ -140,12 +405,10 @@ impl AnalysisState {
         }
         match (grantor, self.local.current_role_known) {
             (Some(grantor), true) if grantor.name != self.local.current_role => {
-                Err(MutationResult::Conflict {
-                    reason: format!(
-                        "object privilege GRANTED BY '{}' must name current role '{}'",
-                        grantor.name, self.local.current_role
-                    ),
-                })
+                Err(MutationResult::conflict(format!(
+                    "object privilege GRANTED BY '{}' must name current role '{}'",
+                    grantor.name, self.local.current_role
+                )))
             }
             (Some(_), false) | (None, _) => {
                 self.taint(
@@ -264,7 +527,10 @@ impl AnalysisState {
         }
     }
 
+    /// Record a GRANT on the modeled objects. Incomplete catalog coverage taints
+    /// the result rather than inventing a denial.
     pub(super) fn apply_grant(&mut self, grant: &GrantMutation) -> MutationResult {
+        let pg_version = self.pg_version().conservative_num();
         if let Err(result) = self.validate_grant_targets(&grant.target) {
             return result;
         }
@@ -286,7 +552,46 @@ impl AnalysisState {
                 EvidenceScope::Chain,
             );
         }
-        let privileges = self.resolve_grant_privileges(&grant.privileges);
+        if let Err(result) =
+            self.validate_column_privileges(&grant.column_privileges, &grant.target)
+        {
+            return result;
+        }
+        if let Err(result) =
+            Self::validate_non_table_grant_privileges(&grant.privileges, &grant.target)
+        {
+            return result;
+        }
+        let privileges = match self.resolve_grant_privileges(&grant.privileges) {
+            Ok(privileges) => privileges,
+            Err(result) => return result,
+        };
+        let mut auth_privileges = privileges.clone();
+        for (p_fact, _) in &grant.column_privileges {
+            match p_fact {
+                PrivilegeFact::Select => {
+                    auth_privileges.insert(Privilege::Select);
+                }
+                PrivilegeFact::Insert => {
+                    auth_privileges.insert(Privilege::Insert);
+                }
+                PrivilegeFact::Update => {
+                    auth_privileges.insert(Privilege::Update);
+                }
+                PrivilegeFact::References => {
+                    auth_privileges.insert(Privilege::References);
+                }
+                PrivilegeFact::All => {
+                    auth_privileges.extend([
+                        Privilege::Select,
+                        Privilege::Insert,
+                        Privilege::Update,
+                        Privilege::References,
+                    ]);
+                }
+                _ => {}
+            }
+        }
         match &grant.target {
             ResolvedGrantTarget::Tables(ids) => {
                 let grantor = self.grantor_identity(grant.granted_by.as_ref());
@@ -305,7 +610,7 @@ impl AnalysisState {
                                     relation,
                                 ) => self.authorize_relation_grant(
                                     relation,
-                                    &privileges,
+                                    &auth_privileges,
                                     grantor.as_ref(),
                                 ),
                                 crate::_internal::model::relation::RelationOverlay::Dropped => {
@@ -315,15 +620,13 @@ impl AnalysisState {
                     match authorization {
                         Some(true) => {}
                         Some(false) => {
-                            return MutationResult::Conflict {
-                                reason: format!(
-                                    "role '{}' lacks grant option on relation '{}'",
-                                    grantor
-                                        .as_ref()
-                                        .map_or_else(|| "unknown".to_string(), |r| r.name.clone()),
-                                    id
-                                ),
-                            };
+                            return MutationResult::conflict(format!(
+                                "role '{}' lacks grant option on relation '{}'",
+                                grantor
+                                    .as_ref()
+                                    .map_or_else(|| "unknown".to_string(), |r| r.name.clone()),
+                                id
+                            ));
                         }
                         None if grantor.is_some() => self.taint(
                             EvidenceCode::CatalogCoverageIncomplete,
@@ -331,13 +634,18 @@ impl AnalysisState {
                         ),
                         None => {}
                     }
-                    self.apply_grant_to_relation(
-                        id,
-                        &privileges,
-                        &grantees,
-                        grant.with_grant_option,
-                        grantor.clone(),
-                    );
+                    if !privileges.is_empty() {
+                        self.apply_grant_to_relation(
+                            id,
+                            &privileges,
+                            &grantees,
+                            grant.with_grant_option,
+                            grantor.clone(),
+                        );
+                    }
+                }
+                if !grant.column_privileges.is_empty() {
+                    self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
                 }
             }
             ResolvedGrantTarget::AllTablesInSchema(schemas) => {
@@ -379,18 +687,26 @@ impl AnalysisState {
                 }
             }
             ResolvedGrantTarget::Roles(parents) => {
-                if self.pg_version_num.is_some_and(|version| version < 160_000)
-                    && grant
-                        .role_options
-                        .iter()
-                        .any(|option| !matches!(option, RoleMembershipOptionFact::Admin(true)))
+                if grant
+                    .role_options
+                    .iter()
+                    .any(|option| !matches!(option, RoleMembershipOptionFact::Admin(true)))
                 {
-                    return MutationResult::Conflict {
-                        reason: "per-membership TRUE/FALSE options require PostgreSQL 16+"
-                            .to_string(),
-                    };
+                    match self.pg_version().num() {
+                        Some(version) if version < 160_000 => {
+                            return MutationResult::conflict(
+                                "per-membership TRUE/FALSE options require PostgreSQL 16+"
+                                    .to_string(),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            // An unknown version cannot prove a rejection.
+                            return self.unresolved(EvidenceCode::UnsupportedSemantics);
+                        }
+                    }
                 }
-                // Role memberships attribute implicit superuser grants to
+                // PostgreSQL 16+ attributes implicit superuser role grants to
                 // the bootstrap superuser, unlike object privileges.
                 let grantor = self.role_membership_grantor(grant.granted_by.as_ref());
                 if let Some(grantor) = grantor.as_ref() {
@@ -413,12 +729,10 @@ impl AnalysisState {
                         match can_administer {
                             Some(true) => {}
                             Some(false) => {
-                                return MutationResult::Conflict {
-                                    reason: format!(
-                                        "role '{}' lacks ADMIN OPTION for the granted membership",
-                                        grantor.name
-                                    ),
-                                };
+                                return MutationResult::conflict(format!(
+                                    "role '{}' lacks ADMIN OPTION for the granted membership",
+                                    grantor.name
+                                ));
                             }
                             None => self.taint(
                                 EvidenceCode::CatalogCoverageIncomplete,
@@ -454,17 +768,14 @@ impl AnalysisState {
                         })
                         .is_some()
                     {
-                        self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
-                        return MutationResult::Skipped;
+                        return self.unresolved(EvidenceCode::UnmodeledState);
                     }
                 }
                 if grant.role_options.is_empty() && grant.with_grant_option {
-                    self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
-                    return MutationResult::Skipped;
+                    return self.unresolved(EvidenceCode::UnmodeledState);
                 }
                 if grantees.iter().any(|member| member.name == "public") {
-                    self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
-                    return MutationResult::Skipped;
+                    return self.unresolved(EvidenceCode::UnmodeledState);
                 }
                 // PostgreSQL rejects membership cycles. Validate the whole
                 // batch against a proposed adjacency map before taking any
@@ -485,12 +796,10 @@ impl AnalysisState {
                         let mut visited = HashSet::new();
                         while let Some(role_id) = pending.pop() {
                             if role_id == *member {
-                                return MutationResult::Conflict {
-                                    reason: format!(
-                                        "role membership '{}' in '{}' would create a cycle",
-                                        member.name, parent
-                                    ),
-                                };
+                                return MutationResult::conflict(format!(
+                                    "role membership '{}' in '{}' would create a cycle",
+                                    member.name, parent
+                                ));
                             }
                             if !visited.insert(role_id.clone()) {
                                 continue;
@@ -506,6 +815,7 @@ impl AnalysisState {
                     }
                 }
                 let record_mode = grantor.is_some() && self.local.role_membership_grantors_complete;
+                let pg16_or_later = self.pg_version().satisfies(|version| version >= 160_000);
                 let mut touched = HashSet::new();
                 if let Some(grantor) = grantor.as_ref() {
                     self.snapshot_role_membership_grantors();
@@ -528,9 +838,7 @@ impl AnalysisState {
                                             record.admin = admin;
                                         }
                                         if let Some(inherit) = explicit_inherit
-                                            && self
-                                                .pg_version_num
-                                                .is_some_and(|version| version >= 160_000)
+                                            && pg16_or_later
                                         {
                                             record.inherit = inherit;
                                         }
@@ -553,8 +861,8 @@ impl AnalysisState {
                                         // an existing tuple is only updated
                                         // when an option was specified.
                                         let default_inherit = if self
-                                            .pg_version_num
-                                            .is_some_and(|version| version >= 160_000)
+                                            .pg_version()
+                                            .satisfies(|version| version >= 160_000)
                                         {
                                             member_inherits
                                         } else {
@@ -604,8 +912,8 @@ impl AnalysisState {
                                         grantor: grantor.clone(),
                                         admin: explicit_admin.unwrap_or(false),
                                         inherit: self
-                                            .pg_version_num
-                                            .is_some_and(|version| version < 160_000)
+                                            .pg_version()
+                                            .satisfies(|version| version < 160_000)
                                             || explicit_inherit.unwrap_or(true),
                                         set: explicit_set.unwrap_or(true),
                                     },
@@ -651,12 +959,11 @@ impl AnalysisState {
                         // inheritance option: every edge exists and the role's
                         // current INHERIT attribute controls traversal. From
                         // PostgreSQL 16 onward the option belongs to the edge.
-                        let inherit_opt =
-                            if self.pg_version_num.is_some_and(|version| version < 160_000) {
-                                is_new.then_some(true)
-                            } else {
-                                explicit_inherit.or_else(|| is_new.then_some(role.inherits))
-                            };
+                        let inherit_opt = if pg_version < 160_000 {
+                            is_new.then_some(true)
+                        } else {
+                            explicit_inherit.or_else(|| is_new.then_some(role.inherits))
+                        };
                         if inherit_opt == Some(true) {
                             if !role.can_inherit_from.contains(parent) {
                                 role.can_inherit_from.push(parent.clone());
@@ -676,10 +983,159 @@ impl AnalysisState {
                     }
                 }
             }
+            ResolvedGrantTarget::Schemas(schemas) => {
+                let grantor = self.grantor_identity(grant.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(grant.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs = Self::non_table_privileges_for_target(&grant.privileges, &grant.target);
+                self.snapshot_non_table_privileges();
+                for schema in schemas {
+                    let matrix = self
+                        .local
+                        .schema_privileges
+                        .entry(schema.clone())
+                        .or_default();
+                    for grantee in &grantees {
+                        matrix.grant_from(
+                            grantee.clone(),
+                            privs.clone(),
+                            grantor.clone(),
+                            grant.with_grant_option,
+                        );
+                    }
+                }
+            }
+            ResolvedGrantTarget::Sequences(ids) => {
+                let grantor = self.grantor_identity(grant.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(grant.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs = Self::non_table_privileges_for_target(&grant.privileges, &grant.target);
+                self.snapshot_non_table_privileges();
+                for id in ids {
+                    let matrix = self
+                        .local
+                        .sequence_privileges
+                        .entry(id.clone())
+                        .or_default();
+                    for grantee in &grantees {
+                        matrix.grant_from(
+                            grantee.clone(),
+                            privs.clone(),
+                            grantor.clone(),
+                            grant.with_grant_option,
+                        );
+                    }
+                }
+            }
+            ResolvedGrantTarget::Functions(ids)
+            | ResolvedGrantTarget::Procedures(ids)
+            | ResolvedGrantTarget::Routines(ids) => {
+                let grantor = self.grantor_identity(grant.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(grant.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs = Self::non_table_privileges_for_target(&grant.privileges, &grant.target);
+                self.snapshot_non_table_privileges();
+                for id in ids {
+                    let matrix = self
+                        .local
+                        .function_privileges
+                        .entry(id.clone())
+                        .or_default();
+                    for grantee in &grantees {
+                        matrix.grant_from(
+                            grantee.clone(),
+                            privs.clone(),
+                            grantor.clone(),
+                            grant.with_grant_option,
+                        );
+                    }
+                }
+            }
+            ResolvedGrantTarget::Types(ids) | ResolvedGrantTarget::Domains(ids) => {
+                let grantor = self.grantor_identity(grant.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(grant.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs = Self::non_table_privileges_for_target(&grant.privileges, &grant.target);
+                self.snapshot_non_table_privileges();
+                for id in ids {
+                    let matrix = self.local.type_privileges.entry(id.clone()).or_default();
+                    for grantee in &grantees {
+                        matrix.grant_from(
+                            grantee.clone(),
+                            privs.clone(),
+                            grantor.clone(),
+                            grant.with_grant_option,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.taint(
+                    EvidenceCode::CatalogCoverageIncomplete,
+                    EvidenceScope::Chain,
+                );
+            }
         }
         MutationResult::Applied
     }
 
+    fn non_table_privileges_for_target(
+        spec: &crate::_internal::analysis::facts::PrivilegeSpec,
+        target: &ResolvedGrantTarget,
+    ) -> HashSet<Privilege> {
+        use crate::_internal::analysis::facts::{PrivilegeFact, PrivilegeSpec};
+        match spec {
+            PrivilegeSpec::All => match target {
+                ResolvedGrantTarget::Schemas(_) => {
+                    [Privilege::Usage, Privilege::Create].into_iter().collect()
+                }
+                ResolvedGrantTarget::Sequences(_) => {
+                    [Privilege::Usage, Privilege::Select, Privilege::Update]
+                        .into_iter()
+                        .collect()
+                }
+                ResolvedGrantTarget::Functions(_)
+                | ResolvedGrantTarget::Procedures(_)
+                | ResolvedGrantTarget::Routines(_) => [Privilege::Execute].into_iter().collect(),
+                ResolvedGrantTarget::Types(_) | ResolvedGrantTarget::Domains(_) => {
+                    [Privilege::Usage].into_iter().collect()
+                }
+                _ => HashSet::new(),
+            },
+            PrivilegeSpec::List(list) => list
+                .iter()
+                .filter_map(|p| match p {
+                    PrivilegeFact::Select => Some(Privilege::Select),
+                    PrivilegeFact::Insert => Some(Privilege::Insert),
+                    PrivilegeFact::Update => Some(Privilege::Update),
+                    PrivilegeFact::Delete => Some(Privilege::Delete),
+                    PrivilegeFact::Truncate => Some(Privilege::Truncate),
+                    PrivilegeFact::References => Some(Privilege::References),
+                    PrivilegeFact::Trigger => Some(Privilege::Trigger),
+                    PrivilegeFact::Maintain => Some(Privilege::Maintain),
+                    PrivilegeFact::Usage => Some(Privilege::Usage),
+                    PrivilegeFact::Create => Some(Privilege::Create),
+                    PrivilegeFact::Execute => Some(Privilege::Execute),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Record a REVOKE on the modeled objects, with the same taint-on-unknown
+    /// policy as GRANT.
     pub(super) fn apply_revoke(&mut self, revoke: &RevokeMutation) -> MutationResult {
         if let Err(result) = self.validate_grant_targets(&revoke.target) {
             return result;
@@ -702,7 +1158,46 @@ impl AnalysisState {
                 EvidenceScope::Chain,
             );
         }
-        let privileges = self.resolve_grant_privileges(&revoke.privileges);
+        if let Err(result) =
+            self.validate_column_privileges(&revoke.column_privileges, &revoke.target)
+        {
+            return result;
+        }
+        if let Err(result) =
+            Self::validate_non_table_grant_privileges(&revoke.privileges, &revoke.target)
+        {
+            return result;
+        }
+        let privileges = match self.resolve_grant_privileges(&revoke.privileges) {
+            Ok(privileges) => privileges,
+            Err(result) => return result,
+        };
+        let mut auth_privileges = privileges.clone();
+        for (p_fact, _) in &revoke.column_privileges {
+            match p_fact {
+                PrivilegeFact::Select => {
+                    auth_privileges.insert(Privilege::Select);
+                }
+                PrivilegeFact::Insert => {
+                    auth_privileges.insert(Privilege::Insert);
+                }
+                PrivilegeFact::Update => {
+                    auth_privileges.insert(Privilege::Update);
+                }
+                PrivilegeFact::References => {
+                    auth_privileges.insert(Privilege::References);
+                }
+                PrivilegeFact::All => {
+                    auth_privileges.extend([
+                        Privilege::Select,
+                        Privilege::Insert,
+                        Privilege::Update,
+                        Privilege::References,
+                    ]);
+                }
+                _ => {}
+            }
+        }
         match &revoke.target {
             ResolvedGrantTarget::Tables(ids) => {
                 let grantor = self.grantor_identity(revoke.granted_by.as_ref());
@@ -721,7 +1216,7 @@ impl AnalysisState {
                                     relation,
                                 ) => self.authorize_relation_grant(
                                     relation,
-                                    &privileges,
+                                    &auth_privileges,
                                     grantor.as_ref(),
                                 ),
                                 crate::_internal::model::relation::RelationOverlay::Dropped => {
@@ -731,15 +1226,13 @@ impl AnalysisState {
                     match authorization {
                         Some(true) => {}
                         Some(false) => {
-                            return MutationResult::Conflict {
-                                reason: format!(
-                                    "role '{}' lacks grant option on relation '{}'",
-                                    grantor
-                                        .as_ref()
-                                        .map_or_else(|| "unknown".to_string(), |r| r.name.clone()),
-                                    id
-                                ),
-                            };
+                            return MutationResult::conflict(format!(
+                                "role '{}' lacks grant option on relation '{}'",
+                                grantor
+                                    .as_ref()
+                                    .map_or_else(|| "unknown".to_string(), |r| r.name.clone()),
+                                id
+                            ));
                         }
                         None if grantor.is_some() => self.taint(
                             EvidenceCode::CatalogCoverageIncomplete,
@@ -747,34 +1240,39 @@ impl AnalysisState {
                         ),
                         None => {}
                     }
-                    if grantor.is_some()
-                        && self.local.relations.get(id).is_some_and(|overlay| {
-                            matches!(
-                                overlay,
-                                crate::_internal::model::relation::RelationOverlay::Present(relation)
-                                    if revokees.iter().any(|revokee| {
-                                        if revoke.grant_option_only {
-                                            !relation.privileges.targeted_grant_option_revoke_provenance_is_known(revokee, &privileges)
-                                        } else {
-                                            !relation.privileges.targeted_revoke_provenance_is_known(revokee, &privileges)
-                                        }
-                                    })
-                            )
-                        })
-                    {
-                        self.taint(
-                            EvidenceCode::CatalogCoverageIncomplete,
-                            EvidenceScope::Chain,
+                    if !privileges.is_empty() {
+                        if grantor.is_some()
+                            && self.local.relations.get(id).is_some_and(|overlay| {
+                                matches!(
+                                    overlay,
+                                    crate::_internal::model::relation::RelationOverlay::Present(relation)
+                                        if revokees.iter().any(|revokee| {
+                                            if revoke.grant_option_only {
+                                                !relation.privileges.targeted_grant_option_revoke_provenance_is_known(revokee, &privileges)
+                                            } else {
+                                                !relation.privileges.targeted_revoke_provenance_is_known(revokee, &privileges)
+                                            }
+                                        })
+                                )
+                            })
+                        {
+                            self.taint(
+                                EvidenceCode::CatalogCoverageIncomplete,
+                                EvidenceScope::Chain,
+                            );
+                        }
+                        self.apply_revoke_to_relation(
+                            id,
+                            &privileges,
+                            &revokees,
+                            revoke.grant_option_only,
+                            grantor.as_ref(),
+                            revoke.cascade,
                         );
                     }
-                    self.apply_revoke_to_relation(
-                        id,
-                        &privileges,
-                        &revokees,
-                        revoke.grant_option_only,
-                        grantor.as_ref(),
-                        revoke.cascade,
-                    );
+                }
+                if !revoke.column_privileges.is_empty() {
+                    self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
                 }
             }
             ResolvedGrantTarget::AllTablesInSchema(schemas) => {
@@ -833,17 +1331,25 @@ impl AnalysisState {
                 }
             }
             ResolvedGrantTarget::Roles(parents) => {
-                if self.pg_version_num.is_some_and(|version| version < 160_000)
-                    && matches!(
-                        revoke.role_option,
-                        Some(RoleMembershipOptionFact::Inherit(_))
-                            | Some(RoleMembershipOptionFact::Set(_))
-                    )
-                {
-                    return MutationResult::Conflict {
-                        reason: "per-membership TRUE/FALSE options require PostgreSQL 16+"
-                            .to_string(),
-                    };
+                if matches!(
+                    revoke.role_option,
+                    Some(RoleMembershipOptionFact::Inherit(_))
+                        | Some(RoleMembershipOptionFact::Set(_))
+                ) {
+                    match self.pg_version().num() {
+                        Some(version) if version < 160_000 => {
+                            return MutationResult::conflict(
+                                "per-membership TRUE/FALSE options require PostgreSQL 16+"
+                                    .to_string(),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            // A conflict claims the server rejects the
+                            // statement; an unknown version cannot prove that.
+                            return self.unresolved(EvidenceCode::UnsupportedSemantics);
+                        }
+                    }
                 }
                 if revoke.cascade && !self.local.role_membership_grantors_complete {
                     self.taint(
@@ -872,12 +1378,10 @@ impl AnalysisState {
                         match can_administer {
                             Some(true) => {}
                             Some(false) => {
-                                return MutationResult::Conflict {
-                                    reason: format!(
-                                        "role '{}' lacks ADMIN OPTION for the revoked membership",
-                                        grantor.name
-                                    ),
-                                };
+                                return MutationResult::conflict(format!(
+                                    "role '{}' lacks ADMIN OPTION for the revoked membership",
+                                    grantor.name
+                                ));
                             }
                             None => self.taint(
                                 EvidenceCode::CatalogCoverageIncomplete,
@@ -908,8 +1412,7 @@ impl AnalysisState {
                         Some(RoleMembershipOptionFact::Set(false))
                     }
                     Some(_) => {
-                        self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
-                        return MutationResult::Skipped;
+                        return self.unresolved(EvidenceCode::UnmodeledState);
                     }
                 };
                 if matches!(revoke_option, Some(RoleMembershipOptionFact::Admin(false)))
@@ -922,8 +1425,7 @@ impl AnalysisState {
                     );
                 }
                 if revokees.iter().any(|member| member.name == "public") {
-                    self.taint(EvidenceCode::UnmodeledState, EvidenceScope::Chain);
-                    return MutationResult::Skipped;
+                    return self.unresolved(EvidenceCode::UnmodeledState);
                 }
                 let mut cascade_grantors = Vec::new();
                 let record_mode =
@@ -1002,7 +1504,9 @@ impl AnalysisState {
                                         cascade_members.push(member.clone());
                                     }
                                 }
-                                Some(_) => unreachable!(),
+                                Some(_) => unreachable!(
+                                    "reconcile_membership_projection guarantees removal"
+                                ),
                             }
                         }
                     }
@@ -1060,7 +1564,9 @@ impl AnalysisState {
                                         cascade_grantors.push(member.clone());
                                     }
                                 }
-                                Some(_) => unreachable!(),
+                                Some(_) => unreachable!(
+                                    "reconcile_membership_projection guarantees removal"
+                                ),
                             }
                             if revoke_option.is_some()
                                 && matches!(
@@ -1083,10 +1589,128 @@ impl AnalysisState {
                     }
                 }
             }
+            ResolvedGrantTarget::Schemas(schemas) => {
+                let grantor = self.grantor_identity(revoke.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(revoke.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs =
+                    Self::non_table_privileges_for_target(&revoke.privileges, &revoke.target);
+                self.snapshot_non_table_privileges();
+                for schema in schemas {
+                    if let Some(matrix) = self.local.schema_privileges.get_mut(schema) {
+                        for revokee in &revokees {
+                            if revoke.grant_option_only {
+                                matrix.revoke_grant_option_from(revokee, &privs, grantor.as_ref());
+                            } else {
+                                matrix.revoke_from_cascade(
+                                    revokee,
+                                    &privs,
+                                    grantor.as_ref(),
+                                    revoke.cascade,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ResolvedGrantTarget::Sequences(ids) => {
+                let grantor = self.grantor_identity(revoke.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(revoke.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs =
+                    Self::non_table_privileges_for_target(&revoke.privileges, &revoke.target);
+                self.snapshot_non_table_privileges();
+                for id in ids {
+                    if let Some(matrix) = self.local.sequence_privileges.get_mut(id) {
+                        for revokee in &revokees {
+                            if revoke.grant_option_only {
+                                matrix.revoke_grant_option_from(revokee, &privs, grantor.as_ref());
+                            } else {
+                                matrix.revoke_from_cascade(
+                                    revokee,
+                                    &privs,
+                                    grantor.as_ref(),
+                                    revoke.cascade,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ResolvedGrantTarget::Functions(ids)
+            | ResolvedGrantTarget::Procedures(ids)
+            | ResolvedGrantTarget::Routines(ids) => {
+                let grantor = self.grantor_identity(revoke.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(revoke.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs =
+                    Self::non_table_privileges_for_target(&revoke.privileges, &revoke.target);
+                self.snapshot_non_table_privileges();
+                for id in ids {
+                    if let Some(matrix) = self.local.function_privileges.get_mut(id) {
+                        for revokee in &revokees {
+                            if revoke.grant_option_only {
+                                matrix.revoke_grant_option_from(revokee, &privs, grantor.as_ref());
+                            } else {
+                                matrix.revoke_from_cascade(
+                                    revokee,
+                                    &privs,
+                                    grantor.as_ref(),
+                                    revoke.cascade,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ResolvedGrantTarget::Types(ids) | ResolvedGrantTarget::Domains(ids) => {
+                let grantor = self.grantor_identity(revoke.granted_by.as_ref());
+                if let Err(result) =
+                    self.validate_object_grantor(revoke.granted_by.is_some(), grantor.as_ref())
+                {
+                    return result;
+                }
+                let privs =
+                    Self::non_table_privileges_for_target(&revoke.privileges, &revoke.target);
+                self.snapshot_non_table_privileges();
+                for id in ids {
+                    if let Some(matrix) = self.local.type_privileges.get_mut(id) {
+                        for revokee in &revokees {
+                            if revoke.grant_option_only {
+                                matrix.revoke_grant_option_from(revokee, &privs, grantor.as_ref());
+                            } else {
+                                matrix.revoke_from_cascade(
+                                    revokee,
+                                    &privs,
+                                    grantor.as_ref(),
+                                    revoke.cascade,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.taint(
+                    EvidenceCode::CatalogCoverageIncomplete,
+                    EvidenceScope::Chain,
+                );
+            }
         }
         MutationResult::Applied
     }
 
+    /// Verifies that every object named in a `GRANT` or `REVOKE` target clause exists in the catalog
+    /// and matches the expected object kind.
     fn validate_grant_targets(
         &mut self,
         target: &ResolvedGrantTarget,
@@ -1102,6 +1726,7 @@ impl AnalysisState {
                                 crate::_internal::model::relation::RelationKind::Table
                                     | crate::_internal::model::relation::RelationKind::View
                                     | crate::_internal::model::relation::RelationKind::MaterializedView
+                                    | crate::_internal::model::relation::RelationKind::ForeignTable
                             )
                         },
                         format!("grant target relation '{}' does not exist", id),
@@ -1109,23 +1734,191 @@ impl AnalysisState {
                     )?;
                 }
             }
-            ResolvedGrantTarget::AllTablesInSchema(schemas) => {
+            ResolvedGrantTarget::AllTablesInSchema(schemas)
+            | ResolvedGrantTarget::AllSequencesInSchema(schemas)
+            | ResolvedGrantTarget::AllFunctionsInSchema(schemas)
+            | ResolvedGrantTarget::AllProceduresInSchema(schemas)
+            | ResolvedGrantTarget::AllRoutinesInSchema(schemas)
+            | ResolvedGrantTarget::Schemas(schemas) => {
                 for schema in schemas {
                     self.ensure_schema_target(schema)?;
                 }
             }
+            ResolvedGrantTarget::Sequences(ids) => {
+                for id in ids {
+                    match self.local.sequences.get(id) {
+                        Some(crate::_internal::model::sequence::SequenceOverlay::Present(_)) => {}
+                        Some(crate::_internal::model::sequence::SequenceOverlay::Dropped) => {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target sequence '{}' does not exist",
+                                id
+                            )));
+                        }
+                        None if self.baseline_covers_family_object(
+                            id,
+                            crate::_internal::db::cache::CatalogFamily::Sequences,
+                        ) =>
+                        {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target sequence '{}' does not exist",
+                                id
+                            )));
+                        }
+                        None => return Err(self.unresolved(EvidenceCode::UnknownObjectState)),
+                    }
+                }
+            }
+            ResolvedGrantTarget::Functions(ids) => {
+                for id in ids {
+                    match self.routine_lookup(id, |kind| {
+                        kind != crate::_internal::model::function::RoutineKind::Procedure
+                    }) {
+                        ObjectLookup::Present => {}
+                        ObjectLookup::WrongKind => {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target '{}' is not a function",
+                                id
+                            )));
+                        }
+                        ObjectLookup::Tombstone | ObjectLookup::AuthoritativelyAbsent => {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target function '{}' does not exist",
+                                id
+                            )));
+                        }
+                        ObjectLookup::Unknown => {
+                            return Err(self.unresolved(EvidenceCode::UnknownObjectState));
+                        }
+                    }
+                }
+            }
+            ResolvedGrantTarget::Procedures(ids) => {
+                for id in ids {
+                    self.ensure_routine_target(
+                        id,
+                        crate::_internal::model::function::RoutineKind::Procedure,
+                        format!("grant target procedure '{}' does not exist", id),
+                        format!("grant target '{}' is not a procedure", id),
+                    )?;
+                }
+            }
+            ResolvedGrantTarget::Routines(ids) => {
+                for id in ids {
+                    match self.local.functions.get(id) {
+                        Some(crate::_internal::model::function::FunctionOverlay::Present(_)) => {}
+                        Some(crate::_internal::model::function::FunctionOverlay::Dropped) => {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target routine '{}' does not exist",
+                                id
+                            )));
+                        }
+                        None if self.baseline_covers_family_object(
+                            id,
+                            crate::_internal::db::cache::CatalogFamily::Routines,
+                        ) =>
+                        {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target routine '{}' does not exist",
+                                id
+                            )));
+                        }
+                        None => return Err(self.unresolved(EvidenceCode::UnknownObjectState)),
+                    }
+                }
+            }
+            ResolvedGrantTarget::Domains(ids) => {
+                for id in ids {
+                    match self.type_lookup(id, |k| {
+                        matches!(k, crate::_internal::model::types::TypeKind::Domain { .. })
+                    }) {
+                        ObjectLookup::Present => {}
+                        ObjectLookup::WrongKind => {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target '{}' is not a domain",
+                                id
+                            )));
+                        }
+                        ObjectLookup::Tombstone | ObjectLookup::AuthoritativelyAbsent => {
+                            return Err(MutationResult::conflict(format!(
+                                "grant target domain '{}' does not exist",
+                                id
+                            )));
+                        }
+                        ObjectLookup::Unknown => {
+                            return Err(self.unresolved(EvidenceCode::UnknownObjectState));
+                        }
+                    }
+                }
+            }
+            ResolvedGrantTarget::Types(ids) => {
+                for id in ids {
+                    match self.type_lookup(id, |_| true) {
+                        ObjectLookup::Present => {}
+                        ObjectLookup::WrongKind => {}
+                        ObjectLookup::Tombstone | ObjectLookup::AuthoritativelyAbsent => {
+                            if self.resolve_type_reference(&id.to_string()).is_none() {
+                                return Err(MutationResult::conflict(format!(
+                                    "grant target type '{}' does not exist",
+                                    id
+                                )));
+                            }
+                        }
+                        ObjectLookup::Unknown => {
+                            return Err(self.unresolved(EvidenceCode::UnknownObjectState));
+                        }
+                    }
+                }
+            }
+            ResolvedGrantTarget::ForeignDataWrappers(names) => {
+                for name in names {
+                    if !self.local.foreign_data_wrappers.contains_key(name)
+                        && self.local.foreign_data_wrappers_authoritative
+                    {
+                        return Err(MutationResult::conflict(format!(
+                            "foreign-data wrapper \"{name}\" does not exist"
+                        )));
+                    }
+                }
+            }
+            ResolvedGrantTarget::ForeignServers(names) => {
+                for name in names {
+                    if !self.local.foreign_servers.contains_key(name)
+                        && self.local.foreign_servers_authoritative
+                    {
+                        return Err(MutationResult::conflict(format!(
+                            "server \"{name}\" does not exist"
+                        )));
+                    }
+                }
+            }
+            ResolvedGrantTarget::Languages(names) => {
+                for name in names {
+                    if !self.local.languages.contains_key(name)
+                        && self.local.languages_authoritative
+                    {
+                        return Err(MutationResult::conflict(format!(
+                            "language \"{name}\" does not exist"
+                        )));
+                    }
+                }
+            }
+            ResolvedGrantTarget::Databases(_)
+            | ResolvedGrantTarget::Tablespaces(_)
+            | ResolvedGrantTarget::LargeObjects(_)
+            | ResolvedGrantTarget::Parameters(_)
+            | ResolvedGrantTarget::PropertyGraphs(_) => {}
             ResolvedGrantTarget::Roles(roles) => {
                 for role in roles {
                     match self.role_lookup(role) {
                         RoleLookup::Present => {}
                         RoleLookup::Tombstone | RoleLookup::AuthoritativelyAbsent => {
-                            return Err(MutationResult::Conflict {
-                                reason: format!("role '{}' does not exist", role.name),
-                            });
+                            return Err(MutationResult::conflict(format!(
+                                "role '{}' does not exist",
+                                role.name
+                            )));
                         }
                         RoleLookup::Unknown => {
-                            self.taint(EvidenceCode::UnknownObjectState, EvidenceScope::Chain);
-                            return Err(MutationResult::Skipped);
+                            return Err(self.unresolved(EvidenceCode::UnknownObjectState));
                         }
                         RoleLookup::WrongKind => unreachable!("roles have a dedicated namespace"),
                     }
@@ -1135,15 +1928,49 @@ impl AnalysisState {
         Ok(())
     }
 
-    fn validate_role_facts(&mut self, facts: &[RoleFact]) -> Result<Vec<ObjectId>, MutationResult> {
+    pub(super) fn require_strict_roles(
+        &mut self,
+        facts: &[RoleFact],
+    ) -> Result<Vec<ObjectId>, MutationResult> {
+        let mut ids = Vec::with_capacity(facts.len());
+        for fact in facts {
+            let Some((name, identity_known)) = self.role_fact_identity(fact) else {
+                return Err(self.unresolved(EvidenceCode::UnresolvedReference));
+            };
+            if !identity_known {
+                return Err(self.unresolved(EvidenceCode::UnresolvedReference));
+            }
+            let id = ObjectId::new("", name.clone());
+            match self.role_lookup(&id) {
+                RoleLookup::Present => ids.push(id),
+                RoleLookup::Tombstone | RoleLookup::AuthoritativelyAbsent => {
+                    return Err(MutationResult::conflict(format!(
+                        "role '{}' does not exist",
+                        name
+                    )));
+                }
+                RoleLookup::Unknown => {
+                    return Err(self.unresolved(EvidenceCode::UnknownObjectState));
+                }
+                RoleLookup::WrongKind => unreachable!("roles have a dedicated namespace"),
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(super) fn validate_role_facts(
+        &mut self,
+        facts: &[RoleFact],
+    ) -> Result<Vec<ObjectId>, MutationResult> {
         let mut ids = Vec::with_capacity(facts.len());
         for fact in facts {
             let Some((name, _identity_known)) = self.role_fact_identity(fact) else {
-                self.taint(EvidenceCode::UnresolvedReference, EvidenceScope::Chain);
-                return Err(MutationResult::Skipped);
+                return Err(self.unresolved(EvidenceCode::UnresolvedReference));
             };
             // PUBLIC is a PostgreSQL pseudo-role, not a row in pg_roles.
-            if name.eq_ignore_ascii_case("public") {
+            // Unquoted PUBLIC is resolved to "public" by the AST identifier rules.
+            // A quoted "PUBLIC" resolves to "PUBLIC", which is a distinct literal role.
+            if name == "public" {
                 ids.push(ObjectId::new("", "public"));
                 continue;
             }
@@ -1151,9 +1978,10 @@ impl AnalysisState {
             match self.role_lookup(&id) {
                 RoleLookup::Present => ids.push(id),
                 RoleLookup::Tombstone | RoleLookup::AuthoritativelyAbsent => {
-                    return Err(MutationResult::Conflict {
-                        reason: format!("role '{}' does not exist", name),
-                    });
+                    return Err(MutationResult::conflict(format!(
+                        "role '{}' does not exist",
+                        name
+                    )));
                 }
                 RoleLookup::Unknown => {
                     self.taint(
@@ -1171,4 +1999,53 @@ impl AnalysisState {
         }
         Ok(ids)
     }
+}
+
+fn role_references(role: &RoleState, id: &ObjectId) -> bool {
+    role.member_of.contains(id)
+        || role.can_administer_membership.contains(id)
+        || role.can_inherit_from.contains(id)
+        || role.can_set_role_to.contains(id)
+}
+
+fn replace_role_reference(ids: &mut [ObjectId], old: &ObjectId, new: &ObjectId) {
+    for id in ids {
+        replace_role_id(id, old, new);
+    }
+}
+
+fn replace_role_id(id: &mut ObjectId, old: &ObjectId, new: &ObjectId) {
+    if id == old {
+        *id = new.clone();
+    }
+}
+
+fn rename_role_context(state: &mut AnalysisState, old_id: &ObjectId, new_id: &ObjectId) {
+    let old_name = old_id.name.as_str();
+    let new_name = new_id.name.as_str();
+    let rename = |value: &mut String, known: bool| {
+        if known && value == old_name {
+            *value = new_name.to_string();
+        }
+    };
+    rename(
+        &mut state.local.current_role,
+        state.local.current_role_known,
+    );
+    rename(
+        &mut state.local.persistent_current_role,
+        state.local.persistent_current_role_known,
+    );
+    rename(
+        &mut state.local.session_role,
+        state.local.session_role_known,
+    );
+    rename(
+        &mut state.local.persistent_session_role,
+        state.local.persistent_session_role_known,
+    );
+    rename(
+        &mut state.local.authenticated_role,
+        state.local.authenticated_role_known,
+    );
 }

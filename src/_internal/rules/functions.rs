@@ -1,6 +1,11 @@
+//! Routine safety rules (`function-volatility` and `broken-compute-dependency`).
+//!
+//! Warns when a function declared `IMMUTABLE` is used by index expressions or generated columns,
+//! or when replacing/altering a routine breaks dependent views, indexes, or computed columns.
+
 use crate::_internal::analysis::mutations::Mutation;
 use crate::_internal::analysis::state::MutationResult;
-use crate::_internal::report::violations::{ObjectKind, OperationKind, Violation, ViolationTier};
+use crate::_internal::report::violations::{ObjectKind, Violation, ViolationTier};
 use crate::_internal::rules::{
     FUNCTION_CAPABILITIES, FUNCTION_DEPENDENCY_CAPABILITIES, Rule, RuleCapability, RuleContext,
 };
@@ -22,13 +27,43 @@ impl Rule for FunctionVolatilityRule {
         FUNCTION_CAPABILITIES
     }
 
+    fn is_relevant_to(&self, mutation: &Mutation) -> bool {
+        matches!(
+            mutation,
+            Mutation::CreateFunction(_) | Mutation::AlterFunction(_) | Mutation::AlterRoutine(_)
+        )
+    }
+
+    /// Checks `CREATE/ALTER FUNCTION` mutations for `IMMUTABLE` volatility downgrades when indexes or generated columns depend on the function.
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
         let mut violations = Vec::new();
 
-        if let Mutation::AlterFunction(alter) = context.mutation()
-            && let Some(old_func) = context.pre_state().functions.get(&alter.id)
-            && let crate::_internal::analysis::facts::AlterFunctionAction::OptionsChange(new_opts) =
-                &alter.action
+        let (target_id, new_opts) = match context.mutation() {
+            Mutation::AlterFunction(alter) => {
+                if let crate::_internal::analysis::facts::AlterFunctionAction::OptionsChange(
+                    new_opts,
+                ) = &alter.action
+                {
+                    (&alter.id, new_opts)
+                } else {
+                    return violations;
+                }
+            }
+            Mutation::AlterRoutine(alter) => {
+                if let crate::_internal::analysis::facts::AlterFunctionAction::OptionsChange(
+                    new_opts,
+                ) = &alter.action
+                {
+                    (&alter.id, new_opts)
+                } else {
+                    return violations;
+                }
+            }
+            Mutation::CreateFunction(create) if create.or_replace => (&create.id, &create.options),
+            _ => return violations,
+        };
+
+        if let Some(old_func) = context.pre_state().functions.get(target_id)
             && let Some(nv) = new_opts.iter().find_map(|opt| {
                 if let crate::_internal::analysis::facts::FuncOptionFact::Volatility(v) = opt {
                     match v {
@@ -52,18 +87,16 @@ impl Rule for FunctionVolatilityRule {
                 violations.push(Violation {
                     source_range: None,
                     rule_id: self.id(),
-                    operation_kind: OperationKind::AlterFunction,
                     object_kind: ObjectKind::Function,
-                    object_name: alter.id.to_string(),
+                    object_name: target_id.to_string(),
                     tier: self.default_tier(),
                     reason: format!(
                         "Function {} volatility changed from {:?} to {:?}",
-                        alter.id, ov, nv
+                        target_id, ov, nv
                     ),
                     recipe: self.recipe(),
                     dedup_key: None,
                     sql: None,
-                    fk_dependency_related: false,
                 });
             }
         }
@@ -89,14 +122,44 @@ impl Rule for BrokenComputeRule {
         FUNCTION_DEPENDENCY_CAPABILITIES
     }
 
+    fn is_relevant_to(&self, mutation: &Mutation) -> bool {
+        matches!(
+            mutation,
+            Mutation::CreateFunction(_) | Mutation::DropFunction(_) | Mutation::DropRoutine(_)
+        )
+    }
+
     fn evaluate(&self, context: &RuleContext<'_>) -> Vec<Violation> {
-        if !matches!(context.result(), MutationResult::Conflict { .. }) {
+        if let Mutation::CreateFunction(func) = context.mutation()
+            && func.or_replace
+            && !context.result().is_conflict()
+            && let Some(idx_id) = context.state().index_depending_on_function(&func.id)
+        {
+            return vec![Violation {
+                source_range: None,
+                rule_id: self.id(),
+                object_kind: ObjectKind::Function,
+                object_name: func.id.to_string(),
+                tier: ViolationTier::Tier1,
+                reason: format!(
+                    "Replacing IMMUTABLE function '{}' used by expression index '{}' can silently corrupt index lookups until REINDEX",
+                    func.id, idx_id
+                ),
+                recipe: "Avoid changing the output semantics of an IMMUTABLE function used by an index, or schedule a REINDEX CONCURRENTLY immediately after.",
+                dedup_key: None,
+                sql: None,
+            }];
+        }
+        if !matches!(context.result(), MutationResult::Conflict(_)) {
             return vec![];
         }
-        if let Mutation::DropFunction(drop) = context.mutation()
-            && !drop.cascade
-        {
-            for sig in &drop.signatures {
+        let signatures = match context.mutation() {
+            Mutation::DropFunction(drop) if !drop.cascade => Some(&drop.signatures),
+            Mutation::DropRoutine(drop) if !drop.cascade => Some(&drop.signatures),
+            _ => None,
+        };
+        if let Some(signatures) = signatures {
+            for sig in signatures {
                 let sig_str = format!("{}({})", sig.name.name.resolve(), sig.params.join(","));
                 let schema = context.state().resolve_function_schema(&sig.name, &sig_str);
                 let function_id =
@@ -117,7 +180,7 @@ impl Rule for BrokenComputeRule {
                     return vec![Violation {
                         source_range: None,
                         rule_id: self.id(),
-                        operation_kind: OperationKind::DropFunction,
+
                         object_kind: ObjectKind::Function,
                         object_name: function_id.to_string(),
                         tier: self.default_tier(),
@@ -128,7 +191,6 @@ impl Rule for BrokenComputeRule {
                         recipe: self.recipe(),
                         dedup_key: None,
                         sql: None,
-                        fk_dependency_related: false,
                     }];
                 }
             }

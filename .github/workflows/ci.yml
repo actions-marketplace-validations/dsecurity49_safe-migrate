@@ -7,6 +7,10 @@ on:
   pull_request:
     branches: [ "main" ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -17,6 +21,7 @@ jobs:
   test:
     name: Build and Test
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -30,16 +35,31 @@ jobs:
           components: clippy, rustfmt
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
         run: cargo fmt -- --check
+      - name: Check shell syntax
+        # A syntax error in any load-bearing shell script would make the fixture
+        # suite silently skip. scripts/lib/ is a subdirectory not matched by
+        # scripts/*, so it is enumerated explicitly; non-shell helpers in these
+        # directories are not parsed as shell.
+        run: |
+          set -eu
+          for script in scripts/* scripts/lib/* live_tests/*.sh install.sh; do
+            [ -f "$script" ] || continue
+            case "$script" in *.py) continue ;; esac
+            bash -n "$script"
+          done
 
       - name: Verify installer contract
         run: sh scripts/test-install-dry-run
 
       - name: Verify Action shell contracts
         run: sh scripts/test-action-contract
+
+      - name: Verify distribution packaging
+        run: bash scripts/test-dist-packaging
 
       - name: Build (locked)
         run: cargo build --locked --verbose
@@ -50,6 +70,7 @@ jobs:
 
       - name: Run tests (locked)
         run: cargo test --locked --verbose
+
 
       - name: Verify crate package
         run: cargo package --locked
@@ -67,8 +88,9 @@ jobs:
           cargo audit
 
   msrv:
-    name: Rust 1.94 MSRV
+    name: Rust 1.99 MSRV
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -76,10 +98,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust 1.94
+      - name: Install Rust 1.99
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable 2026-09-03
         with:
-          toolchain: 1.94.0
+          toolchain: 1.99.0
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check all targets with the MSRV
         run: cargo check --all-targets --locked
@@ -87,6 +112,7 @@ jobs:
   platform-smoke:
     name: Runtime smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +127,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable 2026-09-03
 
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Build runtime
         run: cargo build --locked
 
@@ -110,6 +139,7 @@ jobs:
   live-differential:
     name: PostgreSQL ${{ matrix.postgres }} differential harness
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -166,7 +196,7 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable 2026-09-03
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Enable logical replication on publisher
         shell: bash
@@ -226,6 +256,41 @@ jobs:
       - name: Validate a connected logical subscription
         run: scripts/live-connected-subscription
 
+      - name: Verify CDC publisher rules and restricted-role sync against PostgreSQL
+        shell: sh
+        run: |
+          . ./scripts/lib/run-exact-test.sh
+          run_exact_test "ci:live_cdc_oracle" internal_tests::live_cdc_oracle::cdc_publisher_rules_match_live_postgresql_sqlstates_and_catalog --test-threads=1
+          run_exact_test "ci:live_cdc_oracle" internal_tests::live_cdc_oracle::restricted_role_sync_degrades_gracefully_without_crashing --test-threads=1
+
+      - name: Verify DML scan and FK cascade rules against live PostgreSQL EXPLAIN plans
+        shell: sh
+        run: |
+          . ./scripts/lib/run-exact-test.sh
+          run_exact_test "ci:live_dml_oracle" internal_tests::live_dml_oracle::dml_rules_match_live_postgresql_explain_plans --test-threads=1
+
+      - name: Verify lock-mode and table-rewrite parity with PostgreSQL
+        shell: sh
+        run: |
+          . ./scripts/lib/run-exact-test.sh
+          run_exact_test "ci:live_lock_modes" internal_tests::live_lock_modes::constraint_lock_modes_match_postgresql --test-threads=1
+          run_exact_test "ci:live_lock_modes" internal_tests::live_lock_modes::engine_lock_mode_and_table_rewrite_parity_matches_postgresql --test-threads=1
+          run_exact_test "ci:live_lock_modes" internal_tests::live_lock_modes::index_and_refresh_lock_modes_match_postgresql --test-threads=1
+          run_exact_test "ci:live_lock_modes" internal_tests::live_lock_modes::table_ddl_lock_modes_match_postgresql --test-threads=1
+
+      - name: Verify partition-bound parity oracle against PostgreSQL
+        shell: sh
+        run: |
+          . ./scripts/lib/run-exact-test.sh
+          run_exact_test "ci:live_parity_oracle" internal_tests::live_parity_oracle::partition_bounds_parity_oracle_live --test-threads=1
+
+      - name: Verify sync equivalence and interrupted partition detach against PostgreSQL
+        shell: sh
+        run: |
+          . ./scripts/lib/run-exact-test.sh
+          run_exact_test "ci:mr_sync_equivalence" internal_tests::live_differential_harness::mr_sync_equivalence_matches_live_postgresql_catalog --test-threads=1
+          run_exact_test "ci:live_interrupted_partition_detach_finalize" internal_tests::live_differential_harness::live_interrupted_partition_detach_finalize --test-threads=1
+
       - name: Compare simulator state with PostgreSQL
         shell: bash
         run: |
@@ -234,7 +299,7 @@ jobs:
 
       - name: Upload differential log
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: live-differential-postgres-${{ matrix.postgres }}
           path: live-differential-postgres-${{ matrix.postgres }}.log
@@ -243,6 +308,7 @@ jobs:
   action-smoke:
     name: Reusable Action smoke test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:18@sha256:4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280
@@ -308,7 +374,7 @@ jobs:
         run: |
           test "$SYNC_STATUS" = "refreshed"
           test "$BASELINE_SOURCE" = "synced"
-          test "$CACHE_PATH" = "$HOME/.cache/safe-migrate-action/baselines/action-smoke/baseline-v8.cache"
+          test "$CACHE_PATH" = "$HOME/.cache/safe-migrate-action/baselines/action-smoke/baseline-v14.cache"
           test -z "$JSON_REPORT"
           rm -f -- "$CACHE_PATH"
 
@@ -464,31 +530,27 @@ jobs:
           grep -q '"rule_id": "drop-database"' \
             "$JSON_REPORT"
 
-      - name: Reject encryption mode that disagrees with explicit config
-        id: encryption_config_mismatch
-        continue-on-error: true
+      - name: Allow encrypted-cache override with plaintext explicit config
+        id: encryption_config_override
         uses: ./
         env:
           SAFE_MIGRATE_CACHE_KEY: "1111111111111111111111111111111111111111111111111111111111111111"
         with:
           mode: lint
-          path: live_tests/rule_01_irreversible-migration/safe_002_add_col.sql
+          path: ${{ steps.sync_fixture.outputs.migration }}
           config: safe-migrate.toml
           baseline: action-smoke
           encrypted-cache: "true"
-          output-dir: action-encryption-config-mismatch-artifacts
+          output-dir: action-encryption-config-override-artifacts
 
-      - name: Assert encryption mismatch is operational
+      - name: Assert encrypted-cache override succeeded
         shell: bash
         env:
-          OUTCOME: ${{ steps.encryption_config_mismatch.outcome }}
-          EXIT_CODE: ${{ steps.encryption_config_mismatch.outputs.exit-code }}
-          DIAGNOSTIC_LOG: ${{ steps.encryption_config_mismatch.outputs.diagnostic-log }}
+          EXIT_CODE: ${{ steps.encryption_config_override.outputs.exit-code }}
+          BASELINE_SOURCE: ${{ steps.encryption_config_override.outputs.baseline-source }}
         run: |
-          test "$OUTCOME" = "failure"
-          test "$EXIT_CODE" = "1"
-          grep -q 'encrypted-cache requires cache_encryption = true' \
-            "$DIAGNOSTIC_LOG"
+          test "$EXIT_CODE" = "0"
+          test "$BASELINE_SOURCE" = "github-cache"
 
       - name: Verify advisory mode preserves the analyzer status
         id: advisory
